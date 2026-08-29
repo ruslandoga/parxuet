@@ -57,7 +57,7 @@ fn metadata_summary_dirty(resource: ResourceArc<MetadataResource>) -> MetadataSu
 }
 
 #[rustler::nif(schedule = "DirtyCpu")]
-fn encode_original_dirty<'a>(
+fn copy_original_dirty<'a>(
     env: Env<'a>,
     resource: ResourceArc<MetadataResource>,
 ) -> Result<Binary<'a>, String> {
@@ -74,7 +74,7 @@ fn encode_canonical_dirty<'a>(
 }
 
 #[rustler::nif(schedule = "DirtyCpu")]
-fn round_trip_metadata_unchecked_dirty<'a>(
+fn decode_and_copy_original_unchecked_dirty<'a>(
     env: Env<'a>,
     input: Binary<'a>,
 ) -> Result<Binary<'a>, String> {
@@ -83,7 +83,7 @@ fn round_trip_metadata_unchecked_dirty<'a>(
 }
 
 #[rustler::nif(schedule = "DirtyCpu")]
-fn canonical_round_trip_metadata_unchecked_dirty<'a>(
+fn decode_and_encode_canonical_unchecked_dirty<'a>(
     env: Env<'a>,
     input: Binary<'a>,
 ) -> Result<Binary<'a>, String> {

@@ -25,10 +25,14 @@ defmodule Parxuet.NativeFooterBench do
         {operation, function} <- [
           unsafe_decode_resource: fn -> Native.unsafe_decode_footer(footer) end,
           summary: fn -> Native.summary(resource) end,
-          copy_original: fn -> Native.encode_footer(resource) end,
+          copy_original: fn -> Native.copy_original_footer(resource) end,
           canonical_encode: fn -> Native.encode_canonical_footer(resource) end,
-          unsafe_decode_and_copy_original: fn -> Native.unsafe_round_trip(footer) end,
-          unsafe_decode_and_canonical_encode: fn -> Native.unsafe_canonical_round_trip(footer) end
+          unsafe_decode_and_copy_original: fn ->
+            Native.unsafe_decode_and_copy_original(footer)
+          end,
+          unsafe_decode_and_canonical_encode: fn ->
+            Native.unsafe_decode_and_encode_canonical(footer)
+          end
         ] do
       :erlang.garbage_collect()
       smoke!(operation, function.())

@@ -7,10 +7,10 @@ This isolated prototype uses Rustler 0.38 and Apache Arrow Rust `parquet`
 The native resource owns Arrow's decoded `ParquetMetaData` plus the exact
 original footer bytes. Exact retention is intentional: Arrow's public semantic
 model does not expose every wire field (for example `ColumnMetaData` key/value
-metadata) and cannot re-emit unknown future fields. `encode_footer/1` and
-`round_trip/1` therefore copy the validated original; they are controls, not
-writer benchmarks. The explicitly named
-`encode_canonical_footer/1` and `canonical_round_trip/1` use Arrow's public
+metadata) and cannot re-emit unknown future fields. `copy_original_footer/1`
+and `decode_and_copy_original/1` therefore copy the validated original; they
+are controls, not writer benchmarks. The explicitly named
+`encode_canonical_footer/1` and `decode_and_encode_canonical/1` use Arrow's public
 `ParquetMetaDataWriter` and may normalize schema, encoding order, column order,
 optional totals, statistics, and unknown fields. Canonical output is tested by
 semantic re-decoding, never by unconditional byte identity.
@@ -25,7 +25,8 @@ release profile retains Rust's unwind behavior.
 
 ## Safe boundary
 
-`decode_footer/1`, `round_trip/1`, and `canonical_round_trip/1` are safe by
+`decode_footer/1`, `decode_and_copy_original/1`, and
+`decode_and_encode_canonical/1` are safe by
 default. They first run Parxuet's schema-aware pure-Elixir Compact Protocol
 decoder, which validates expected field wire types with limits of 64 MiB, 64
 wire levels, 131,072 values in one collection, and one million decoded nodes.
@@ -42,11 +43,11 @@ Parquet schema can induce inside Arrow:
 - exactly one complete preorder schema tree;
 - exactly one column chunk per leaf in every row group.
 
-`unsafe_decode_footer/1`, `unsafe_round_trip/1`, and
-`unsafe_canonical_round_trip/1` bypass this schema-aware pass. They exist only
-to measure the Arrow backend on already-trusted fixture bytes. Native parser or
-allocator failures can terminate the BEAM VM, so application data must use the
-safe entry points.
+`unsafe_decode_footer/1`, `unsafe_decode_and_copy_original/1`, and
+`unsafe_decode_and_encode_canonical/1` bypass this schema-aware pass. They
+exist only to measure the Arrow backend on already-trusted fixture bytes.
+Native parser or allocator failures can terminate the BEAM VM, so application
+data must use the safe entry points.
 
 ## Native defense in depth
 
@@ -86,7 +87,7 @@ metadata writer performance measurement.
 ```elixir
 {:ok, resource} = Parxuet.Native.decode_footer(footer_payload)
 summary = Parxuet.Native.summary(resource)
-{:ok, exact_payload} = Parxuet.Native.encode_footer(resource)
+{:ok, exact_payload} = Parxuet.Native.copy_original_footer(resource)
 {:ok, canonical_payload} = Parxuet.Native.encode_canonical_footer(resource)
 ```
 

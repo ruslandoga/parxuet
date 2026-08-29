@@ -27,10 +27,11 @@ defmodule Parxuet.NativeTest do
 
     assert input_bytes == byte_size(footer)
     assert collection_items >= 1
-    assert {:ok, ^footer} = Native.encode_footer(resource)
-    assert {:ok, ^footer} = Native.round_trip(footer)
+    assert {:ok, ^footer} = Native.copy_original_footer(resource)
+    assert {:ok, ^footer} = Native.decode_and_copy_original(footer)
 
     assert {:ok, canonical} = Native.encode_canonical_footer(resource)
+    assert {:ok, ^canonical} = Native.decode_and_encode_canonical(footer)
     assert {:ok, canonical_resource} = Native.decode_footer(canonical)
     assert Native.summary(canonical_resource).num_rows == 0
   end
@@ -38,8 +39,9 @@ defmodule Parxuet.NativeTest do
   test "unsafe entry points are explicit and still require one exact footer" do
     assert {:ok, footer} = Thrift.encode_file_metadata(minimal_metadata())
     assert {:ok, resource} = Native.unsafe_decode_footer(footer)
-    assert {:ok, ^footer} = Native.encode_footer(resource)
-    assert {:ok, ^footer} = Native.unsafe_round_trip(footer)
+    assert {:ok, ^footer} = Native.copy_original_footer(resource)
+    assert {:ok, ^footer} = Native.unsafe_decode_and_copy_original(footer)
+    assert {:ok, _canonical} = Native.unsafe_decode_and_encode_canonical(footer)
 
     assert {:error, message} = Native.unsafe_decode_footer(footer <> "tail")
     assert message =~ "trailing bytes"
@@ -175,7 +177,7 @@ defmodule Parxuet.NativeTest do
         for path <- Path.wildcard(Path.join(directory, "*.parquet")) do
           footer = extract_footer!(path)
           assert {:ok, resource} = Native.decode_footer(footer), path
-          assert {:ok, ^footer} = Native.encode_footer(resource), path
+          assert {:ok, ^footer} = Native.copy_original_footer(resource), path
           assert {:ok, canonical} = Native.encode_canonical_footer(resource), path
           refute canonical == <<>>
           assert {:ok, canonical_resource} = Native.decode_footer(canonical), path

@@ -6,9 +6,9 @@ defmodule Parxuet.Native do
   Compact Protocol decoder and validate Parquet's flattened schema and row
   group shape. Only that validated, exact footer prefix is passed to Arrow.
 
-  Decoding returns an opaque native resource. `encode_footer/1` and
-  `round_trip/1` preserve the validated original payload byte-for-byte,
-  including fields Arrow does not expose semantically. Use
+  Decoding returns an opaque native resource. `copy_original_footer/1` and
+  `decode_and_copy_original/1` preserve the validated original payload
+  byte-for-byte, including fields Arrow does not expose semantically. Use
   `encode_canonical_footer/1` to exercise Arrow's public metadata writer; that
   operation is semantic and can normalize or omit fields documented by Arrow.
 
@@ -75,8 +75,8 @@ defmodule Parxuet.Native do
   def summary(resource), do: Nif.metadata_summary_dirty(resource)
 
   @doc "Returns the validated original footer payload byte-for-byte."
-  @spec encode_footer(metadata_resource()) :: {:ok, binary()} | {:error, String.t()}
-  def encode_footer(resource), do: Nif.encode_original_dirty(resource)
+  @spec copy_original_footer(metadata_resource()) :: {:ok, binary()} | {:error, String.t()}
+  def copy_original_footer(resource), do: Nif.copy_original_dirty(resource)
 
   @doc "Encodes the semantic Arrow metadata through `ParquetMetaDataWriter`."
   @spec encode_canonical_footer(metadata_resource()) ::
@@ -84,11 +84,12 @@ defmodule Parxuet.Native do
   def encode_canonical_footer(resource), do: Nif.encode_canonical_dirty(resource)
 
   @doc "Safely validates and reproduces an exact footer payload."
-  @spec round_trip(binary()) :: {:ok, binary()} | {:error, decode_error() | String.t()}
-  def round_trip(binary) when is_binary(binary) do
+  @spec decode_and_copy_original(binary()) ::
+          {:ok, binary()} | {:error, decode_error() | String.t()}
+  def decode_and_copy_original(binary) when is_binary(binary) do
     with :ok <- validate_size(binary),
          {:ok, validated_prefix} <- prevalidate_footer(binary) do
-      Nif.round_trip_metadata_unchecked_dirty(validated_prefix)
+      Nif.decode_and_copy_original_unchecked_dirty(validated_prefix)
     end
   end
 
@@ -98,21 +99,21 @@ defmodule Parxuet.Native do
   This has the same VM-termination caveat as `unsafe_decode_footer/1` and is
   intended only for controlled benchmark inputs.
   """
-  @spec unsafe_round_trip(binary()) ::
+  @spec unsafe_decode_and_copy_original(binary()) ::
           {:ok, binary()} | {:error, :footer_too_large | String.t()}
-  def unsafe_round_trip(binary) when is_binary(binary) do
+  def unsafe_decode_and_copy_original(binary) when is_binary(binary) do
     with :ok <- validate_size(binary) do
-      Nif.round_trip_metadata_unchecked_dirty(binary)
+      Nif.decode_and_copy_original_unchecked_dirty(binary)
     end
   end
 
   @doc "Safely validates and re-encodes a footer through Arrow's metadata writer."
-  @spec canonical_round_trip(binary()) ::
+  @spec decode_and_encode_canonical(binary()) ::
           {:ok, binary()} | {:error, decode_error() | String.t()}
-  def canonical_round_trip(binary) when is_binary(binary) do
+  def decode_and_encode_canonical(binary) when is_binary(binary) do
     with :ok <- validate_size(binary),
          {:ok, validated_prefix} <- prevalidate_footer(binary) do
-      Nif.canonical_round_trip_metadata_unchecked_dirty(validated_prefix)
+      Nif.decode_and_encode_canonical_unchecked_dirty(validated_prefix)
     end
   end
 
@@ -122,11 +123,11 @@ defmodule Parxuet.Native do
   This has the same VM-termination caveat as `unsafe_decode_footer/1` and is
   intended only for controlled benchmark inputs.
   """
-  @spec unsafe_canonical_round_trip(binary()) ::
+  @spec unsafe_decode_and_encode_canonical(binary()) ::
           {:ok, binary()} | {:error, :footer_too_large | String.t()}
-  def unsafe_canonical_round_trip(binary) when is_binary(binary) do
+  def unsafe_decode_and_encode_canonical(binary) when is_binary(binary) do
     with :ok <- validate_size(binary) do
-      Nif.canonical_round_trip_metadata_unchecked_dirty(binary)
+      Nif.decode_and_encode_canonical_unchecked_dirty(binary)
     end
   end
 
