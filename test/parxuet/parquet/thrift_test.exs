@@ -5,6 +5,8 @@ defmodule Parxuet.Parquet.ThriftTest do
   alias Parxuet.Parquet.Thrift.Plan
   alias Parxuet.Parquet.Thrift.Schema
   alias Parxuet.Thrift.Compact
+  alias Parxuet.Thrift.Compiled.Field, as: CompiledField
+  alias Parxuet.Thrift.Compiled.Reference, as: CompiledReference
   alias Parxuet.Thrift.Compiled.Record, as: CompiledRecord
   alias Parxuet.Thrift.Error
   alias Parxuet.Thrift.Schema.Enumeration
@@ -53,6 +55,7 @@ defmodule Parxuet.Parquet.ThriftTest do
     assert :ok = Plan.warmup()
     assert %CompiledRecord{} = plan = Plan.file_metadata()
     assert Plan.file_metadata() === plan
+    refute contains_symbolic_reference?(plan)
 
     encoded = hex("15 02 19 1C 48 06 73 63 68 65 6D 61 15 00 00 16 00 19 0C 00")
 
@@ -281,4 +284,17 @@ defmodule Parxuet.Parquet.ThriftTest do
     |> String.replace(~r/\s+/, "")
     |> Base.decode16!(case: :mixed)
   end
+
+  defp contains_symbolic_reference?(%CompiledReference{}), do: true
+
+  defp contains_symbolic_reference?(%CompiledRecord{fields: fields}),
+    do: Enum.any?(fields, &contains_symbolic_reference?/1)
+
+  defp contains_symbolic_reference?(%CompiledField{type: type}),
+    do: contains_symbolic_reference?(type)
+
+  defp contains_symbolic_reference?({:list, element}),
+    do: contains_symbolic_reference?(element)
+
+  defp contains_symbolic_reference?(_other), do: false
 end

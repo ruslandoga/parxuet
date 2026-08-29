@@ -94,11 +94,26 @@ defmodule Parxuet.Thrift.Compiled do
 
   @spec compile(term(), keyword()) :: term()
   def compile(schema, options \\ []) do
-    options = Keyword.validate!(options, codec: nil, resolver: nil)
+    options = Keyword.validate!(options, codec: nil, resolver: nil, references: :symbolic)
+    references = options[:references]
+
+    if references not in [:symbolic, :resolved] do
+      raise ArgumentError,
+            ":references must be either :symbolic or :resolved, got: #{inspect(references)}"
+    end
 
     case options[:codec] do
-      nil -> compile_schema(schema)
-      codec -> compile_codec_schema(schema, codec, options[:resolver] || codec, :root)
+      nil ->
+        compile_schema(schema)
+
+      codec ->
+        compile_codec_schema(
+          schema,
+          codec,
+          options[:resolver] || codec,
+          :root,
+          references
+        )
     end
   end
 
@@ -115,7 +130,7 @@ defmodule Parxuet.Thrift.Compiled do
 
     records =
       Map.new(schema_records, fn {name, record} ->
-        {name, compile_codec_schema(record, codec, resolver, :root)}
+        {name, compile_codec_schema(record, codec, resolver, :root, :symbolic)}
       end)
 
     roots = Map.new(schemas, fn {root, schema} -> {root, schema_record_name(schema)} end)
@@ -201,28 +216,53 @@ defmodule Parxuet.Thrift.Compiled do
 
   defp compile_schema(schema), do: schema
 
-  defp compile_codec_schema({:ref, module, function}, codec, resolver, position) do
+  defp compile_codec_schema(
+         {:ref, module, function},
+         codec,
+         resolver,
+         position,
+         references
+       ) do
     module
     |> apply(function, [])
-    |> compile_codec_schema(codec, resolver, position)
+    |> compile_codec_schema(codec, resolver, position, references)
   end
 
-  defp compile_codec_schema({:list, schema}, codec, resolver, _position) do
-    {:list, compile_codec_schema(schema, codec, resolver, :field)}
+  defp compile_codec_schema({:list, schema}, codec, resolver, _position, references) do
+    {:list, compile_codec_schema(schema, codec, resolver, :field, references)}
   end
 
-  defp compile_codec_schema(%SchemaRecord{name: name} = record, codec, resolver, position) do
-    case position do
-      :root -> compile_record(record, codec, &compile_codec_schema(&1, codec, resolver, :field))
-      :field -> %CompiledReference{resolver: resolver, name: name}
+  defp compile_codec_schema(
+         %SchemaRecord{name: name} = record,
+         codec,
+         resolver,
+         position,
+         references
+       ) do
+    case {position, references} do
+      {:field, :symbolic} ->
+        %CompiledReference{resolver: resolver, name: name}
+
+      {_position, _references} ->
+        compile_record(
+          record,
+          codec,
+          &compile_codec_schema(&1, codec, resolver, :field, references)
+        )
     end
   end
 
-  defp compile_codec_schema(%SchemaEnumeration{} = enumeration, _codec, _resolver, _position) do
+  defp compile_codec_schema(
+         %SchemaEnumeration{} = enumeration,
+         _codec,
+         _resolver,
+         _position,
+         _references
+       ) do
     struct(CompiledEnumeration, Map.from_struct(enumeration))
   end
 
-  defp compile_codec_schema(schema, _codec, _resolver, _position), do: schema
+  defp compile_codec_schema(schema, _codec, _resolver, _position, _references), do: schema
 
   defp collect_schema_records({:ref, module, function}, records) do
     module
