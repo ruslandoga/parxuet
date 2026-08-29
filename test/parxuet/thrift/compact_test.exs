@@ -56,6 +56,19 @@ defmodule Parxuet.Thrift.CompactTest do
       assert {:ok, %{first: 7, last: 8}, ""} = Compact.decode(encoded, schema)
     end
 
+    test "resumes known fields after an unknown list of maps and structs" do
+      schema =
+        Schema.record(:known_fields, [
+          Schema.field(1, :first, :i32, required: true),
+          Schema.field(3, :last, :i32, required: true)
+        ])
+
+      # Field 2 is list<map<i32, struct<binary>>> and must be skipped as one nested value.
+      encoded = hex("15 0E 19 1B 01 5C 02 18 01 78 00 15 10 00")
+
+      assert {:ok, %{first: 7, last: 8}, ""} = Compact.decode(encoded, schema)
+    end
+
     test "skips Parquet's reserved long-form extension field" do
       schema = Schema.record(:empty, [])
       encoded = hex("08 FE FF 03 01 78 00")
@@ -143,6 +156,28 @@ defmodule Parxuet.Thrift.CompactTest do
   end
 
   describe "collections, enums, and unions" do
+    test "decodes scalar list elements directly across every supported scalar schema" do
+      mode = Schema.enumeration(:mode, plain: 0, dictionary: 8)
+
+      for {schema, values} <- [
+            {:bool, [true, false]},
+            {:i8, [-128, 0, 127]},
+            {:i16, [-32_768, 0, 32_767]},
+            {:i32, [-2_147_483_648, 0, 2_147_483_647]},
+            {:i64, [-9_223_372_036_854_775_808, 0, 9_223_372_036_854_775_807]},
+            {:double, [1.25, :positive_infinity, {:nan, 0x7FF8_0000_0000_0042}]},
+            {:binary, [<<>>, <<0xFF>>]},
+            {:string, ["", "parquet"]},
+            {mode, [:plain, :dictionary, {:unknown, 99}]}
+          ] do
+        assert {:ok, encoded} = Compact.encode(values, {:list, schema})
+        assert {:ok, ^values, "tail"} = Compact.decode(encoded <> "tail", {:list, schema})
+      end
+
+      assert {:error, %Error{reason: :invalid_utf8, offset: 3, path: [0]}} =
+               Compact.decode(hex("18 01 FF"), {:list, :string})
+    end
+
     test "supports short and extended list sizes" do
       schema = Schema.record(:lists, [Schema.field(1, :values, {:list, :i32})])
 
@@ -267,6 +302,80 @@ defmodule Parxuet.Thrift.CompactTest do
   end
 
   describe "malformed input and limits" do
+    test "preserves precise cursor state in structured errors" do
+      assert {:error,
+              %Error{
+                reason: :truncated,
+                offset: 1,
+                path: [],
+                details: %{needed: 1, available: 0}
+              }} = Compact.decode(<<0x80>>, :i32)
+
+      assert {:error,
+              %Error{
+                reason: :varint_overflow,
+                offset: 5,
+                details: %{max_value: 0xFFFF_FFFF}
+              }} = Compact.decode(hex("80 80 80 80 10"), :i32)
+
+      assert {:error,
+              %Error{
+                reason: :varint_overflow,
+                offset: 5,
+                details: %{max_bytes: 5}
+              }} = Compact.decode(hex("80 80 80 80 80"), :i32)
+
+      assert {:error, %Error{reason: :binary_size_limit, offset: 1}} =
+               Compact.decode(<<4, "abcd">>, :binary, max_binary_size: 3)
+
+      assert {:error,
+              %Error{
+                reason: :truncated,
+                offset: 1,
+                details: %{needed: 4, available: 2}
+              }} = Compact.decode(<<4, "ab">>, :binary)
+
+      assert {:error, %Error{reason: :byte_limit, offset: 1}} =
+               Compact.decode(<<4, "abcd">>, :binary, max_bytes: 3)
+
+      assert {:error, %Error{reason: :invalid_utf8, offset: 2}} =
+               Compact.decode(<<1, 0xFF>>, :string)
+
+      assert {:error, %Error{reason: :collection_size_limit, offset: 1}} =
+               Compact.decode(hex("25 02 04"), {:list, :i32}, max_collection_size: 1)
+
+      assert {:error, %Error{reason: :byte_limit, offset: 0}} =
+               Compact.decode(<<>>, :i32, max_bytes: 0)
+    end
+
+    test "returns the complete remainder after reaching the byte limit" do
+      remainder = :binary.copy(<<0xA5>>, 1_000_000)
+
+      assert {:ok, true, ^remainder} =
+               Compact.decode(<<1, remainder::binary>>, :bool, max_bytes: 1)
+    end
+
+    test "tracks nested unknown skip failures without losing path or offset" do
+      schema =
+        Schema.record(:known_fields, [
+          Schema.field(1, :first, :i32, required: true),
+          Schema.field(3, :last, :i32, required: true)
+        ])
+
+      truncated = hex("15 0E 19 1C 18 01")
+
+      assert {:error,
+              %Error{
+                reason: :truncated,
+                offset: 6,
+                path: [{:field, 2}, 0, {:field, 1}],
+                details: %{needed: 1, available: 0}
+              }} = Compact.decode(truncated, schema)
+
+      assert {:error, %Error{reason: :node_limit, offset: 4, path: [{:field, 2}, 0]}} =
+               Compact.decode(truncated, schema, max_nodes: 3)
+    end
+
     test "all truncation prefixes return structured errors" do
       schema =
         Schema.record(:sample, [
@@ -346,6 +455,10 @@ defmodule Parxuet.Thrift.CompactTest do
 
       assert {:error, %Error{reason: :type_mismatch}} =
                Compact.decode(hex("13 00 00"), {:list, :i32})
+    end
+
+    test "keeps the public decoder restricted to byte-aligned binaries" do
+      assert_raise FunctionClauseError, fn -> apply(Compact, :decode, [<<1::1>>, :bool]) end
     end
   end
 

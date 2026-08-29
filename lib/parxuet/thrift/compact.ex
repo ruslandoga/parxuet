@@ -10,8 +10,8 @@ defmodule Parxuet.Thrift.Compact do
 
   defmodule State do
     @moduledoc false
-    @enforce_keys [:rest, :limits]
-    defstruct [:rest, :limits, offset: 0, nodes: 0]
+    @enforce_keys [:limits]
+    defstruct [:limits, offset: 0, nodes: 0]
   end
 
   @stop 0x00
@@ -49,14 +49,11 @@ defmodule Parxuet.Thrift.Compact do
 
   @spec decode(binary(), term(), [decode_option()]) ::
           {:ok, term(), binary()} | {:error, Error.t()}
-  def decode(binary, schema, options \\ []) when is_binary(binary) do
+  # The cursor stays in argument one throughout the decoder. Keeping it out of State and
+  # continuation frames lets the BEAM reuse one binary match context until the final remainder.
+  def decode(buffer, schema, options \\ []) when is_binary(buffer) do
     limits = limits!(options)
-    state = %State{rest: binary, limits: limits}
-
-    case decode_value(state, schema, 0, []) do
-      {:ok, value, %State{rest: rest}} -> {:ok, value, rest}
-      {:error, %Error{} = error} -> {:error, error}
-    end
+    decode_value(buffer, %State{limits: limits}, schema, 0, [], [])
   end
 
   @spec encode(term(), term(), [common_option()]) :: {:ok, binary()} | {:error, Error.t()}
@@ -87,81 +84,183 @@ defmodule Parxuet.Thrift.Compact do
     end)
   end
 
-  defp decode_value(%State{} = state, schema, depth, path) do
+  defp decode_value(<<buffer::bits>>, %State{} = state, schema, depth, path, continuations) do
     with {:ok, state} <- bump_node(state, path),
          :ok <- enforce_depth(state, depth, path) do
-      case resolve(schema) do
-        :bool -> decode_boolean_element(state, path)
-        :i8 -> decode_i8(state, path)
-        :i16 -> decode_signed_integer(state, 16, path)
-        :i32 -> decode_signed_integer(state, 32, path)
-        :i64 -> decode_signed_integer(state, 64, path)
-        :double -> decode_double(state, path)
-        :binary -> decode_binary(state, false, path)
-        :string -> decode_binary(state, true, path)
-        {:list, element_schema} -> decode_list(state, element_schema, depth, path)
-        %Enumeration{} = enumeration -> decode_enumeration(state, enumeration, path)
-        %Record{} = record -> decode_record(state, record, depth, path)
-      end
+      decode_resolved_value(buffer, state, resolve(schema), depth, path, continuations)
     end
   end
 
-  defp decode_record(state, %Record{} = record, depth, path) do
-    decode_record_fields(state, record, depth, path, 0, %{}, MapSet.new(), nil)
+  defp decode_resolved_value(<<buffer::bits>>, state, schema, depth, path, continuations) do
+    case schema do
+      :bool ->
+        decode_boolean_element(buffer, state, path, continuations)
+
+      :i8 ->
+        decode_i8(buffer, state, path, continuations)
+
+      :i16 ->
+        decode_signed_integer(buffer, state, 16, path, continuations)
+
+      :i32 ->
+        decode_signed_integer(buffer, state, 32, path, continuations)
+
+      :i64 ->
+        decode_signed_integer(buffer, state, 64, path, continuations)
+
+      :double ->
+        decode_double(buffer, state, path, continuations)
+
+      :binary ->
+        decode_binary(buffer, state, false, path, continuations)
+
+      :string ->
+        decode_binary(buffer, state, true, path, continuations)
+
+      {:list, element_schema} ->
+        decode_collection_header(
+          buffer,
+          state,
+          path,
+          {:decode_list, element_schema, depth, path},
+          continuations
+        )
+
+      %Enumeration{} = enumeration ->
+        decode_enumeration(buffer, state, enumeration, path, continuations)
+
+      %Record{} = record ->
+        decode_record_fields(
+          buffer,
+          state,
+          record,
+          depth,
+          path,
+          0,
+          %{},
+          MapSet.new(),
+          nil,
+          continuations
+        )
+    end
   end
 
-  defp decode_record_fields(state, record, depth, path, last_id, values, seen, union_value) do
-    with {:ok, <<header>>, state} <- take(state, 1, path) do
+  defp decode_record_fields(
+         <<header, rest::bits>>,
+         state,
+         record,
+         depth,
+         path,
+         last_id,
+         values,
+         seen,
+         union_value,
+         continuations
+       ) do
+    with {:ok, state} <- consume(state, 1, path) do
       if header == @stop do
-        finish_record(state, record, path, values, seen, union_value)
+        finish_record(rest, state, record, path, values, seen, union_value, continuations)
       else
         delta = header >>> 4
         wire_type = header &&& 0x0F
 
-        with :ok <- validate_wire_type(wire_type, :field, state, path),
-             {:ok, field_id, state} <- decode_field_id(state, delta, last_id, path),
-             {:ok, state, values, seen, union_value} <-
-               decode_record_field(
-                 state,
-                 record,
-                 field_id,
-                 wire_type,
-                 depth,
-                 path,
-                 values,
-                 seen,
-                 union_value
-               ) do
-          decode_record_fields(
+        with :ok <- validate_wire_type(wire_type, :field, state, path) do
+          continue_record_field_id(
+            rest,
             state,
+            delta,
+            last_id,
             record,
+            wire_type,
             depth,
             path,
-            field_id,
             values,
             seen,
-            union_value
+            union_value,
+            continuations
           )
         end
       end
     end
   end
 
-  defp decode_field_id(state, 0, _last_id, path) do
-    decode_signed_integer(state, 16, path)
+  defp decode_record_fields(
+         <<buffer::bits>>,
+         state,
+         _record,
+         _depth,
+         path,
+         _last_id,
+         _values,
+         _seen,
+         _union_value,
+         _continuations
+       ) do
+    read_error(state, 1, byte_size(buffer), path)
   end
 
-  defp decode_field_id(state, delta, last_id, path) do
+  defp continue_record_field_id(
+         <<buffer::bits>>,
+         state,
+         0,
+         _last_id,
+         record,
+         wire_type,
+         depth,
+         path,
+         values,
+         seen,
+         union_value,
+         continuations
+       ) do
+    read_unsigned_varint(
+      buffer,
+      state,
+      3,
+      0xFFFF,
+      path,
+      {:record_field_id, record, wire_type, depth, path, values, seen, union_value},
+      continuations
+    )
+  end
+
+  defp continue_record_field_id(
+         <<buffer::bits>>,
+         state,
+         delta,
+         last_id,
+         record,
+         wire_type,
+         depth,
+         path,
+         values,
+         seen,
+         union_value,
+         continuations
+       ) do
     field_id = last_id + delta
 
     if in_signed_range?(field_id, 16) do
-      {:ok, field_id, state}
+      decode_record_field(
+        buffer,
+        state,
+        record,
+        field_id,
+        wire_type,
+        depth,
+        path,
+        values,
+        seen,
+        union_value,
+        continuations
+      )
     else
       error(state, :field_id_out_of_range, path, field_id)
     end
   end
 
   defp decode_record_field(
+         <<buffer::bits>>,
          state,
          %Record{} = record,
          field_id,
@@ -170,7 +269,8 @@ defmodule Parxuet.Thrift.Compact do
          path,
          values,
          seen,
-         union_value
+         union_value,
+         continuations
        ) do
     case record.fields_by_id do
       %{^field_id => %Field{} = field} ->
@@ -189,319 +289,1766 @@ defmodule Parxuet.Thrift.Compact do
           record.union? and not is_nil(union_value) ->
             error(state, :multiple_union_fields, path, [union_tag(union_value), field.name])
 
-          true ->
-            with {:ok, value, state} <-
-                   decode_field_value(state, field.type, wire_type, depth + 1, field_path) do
-              seen = MapSet.put(seen, field_id)
-
-              if record.union? do
-                {:ok, state, values, seen, {field.name, value}}
-              else
-                {:ok, state, Map.put(values, field.name, value), seen, union_value}
-              end
+          resolve(field.type) == :bool ->
+            with {:ok, state} <- bump_node(state, field_path),
+                 :ok <- enforce_depth(state, depth + 1, field_path) do
+              continue_decoding(
+                buffer,
+                wire_type == @boolean_true,
+                state,
+                [
+                  {:record_field, record, field_id, field, depth, path, values, seen, union_value}
+                  | continuations
+                ]
+              )
             end
+
+          true ->
+            decode_value(
+              buffer,
+              state,
+              field.type,
+              depth + 1,
+              field_path,
+              [
+                {:record_field, record, field_id, field, depth, path, values, seen, union_value}
+                | continuations
+              ]
+            )
         end
 
       %{} ->
-        cond do
-          record.union? and not is_nil(union_value) ->
-            error(state, :multiple_union_fields, path, [
-              union_tag(union_value),
-              {:field, field_id}
-            ])
-
-          true ->
-            with {:ok, state} <-
-                   skip_wire_value(
-                     state,
-                     wire_type,
-                     :field,
-                     depth + 1,
-                     path ++ [{:field, field_id}]
-                   ) do
-              union_value =
-                if record.union?,
-                  do: {:unknown, field_id, wire_type_name(wire_type)},
-                  else: union_value
-
-              {:ok, state, values, seen, union_value}
-            end
+        if record.union? and not is_nil(union_value) do
+          error(state, :multiple_union_fields, path, [
+            union_tag(union_value),
+            {:field, field_id}
+          ])
+        else
+          skip_wire_value(
+            buffer,
+            state,
+            wire_type,
+            :field,
+            depth + 1,
+            path ++ [{:field, field_id}],
+            [
+              {:unknown_record_field, record, field_id, wire_type, depth, path, values, seen,
+               union_value}
+              | continuations
+            ]
+          )
         end
     end
   end
 
-  defp decode_field_value(state, schema, wire_type, depth, path) do
-    if resolve(schema) == :bool do
-      with {:ok, state} <- bump_node(state, path),
-           :ok <- enforce_depth(state, depth, path) do
-        {:ok, wire_type == @boolean_true, state}
-      end
-    else
-      decode_value(state, schema, depth, path)
-    end
+  defp finish_record(
+         <<buffer::bits>>,
+         state,
+         %Record{union?: true},
+         _path,
+         _values,
+         _seen,
+         union_value,
+         continuations
+       ) do
+    continue_decoding(buffer, union_value, state, continuations)
   end
 
-  defp finish_record(state, %Record{union?: true}, _path, _values, _seen, union_value) do
-    {:ok, union_value, state}
-  end
-
-  defp finish_record(state, %Record{} = record, path, values, seen, _union_value) do
+  defp finish_record(
+         <<buffer::bits>>,
+         state,
+         %Record{} = record,
+         path,
+         values,
+         seen,
+         _union_value,
+         continuations
+       ) do
     missing =
       for %Field{required?: true} = field <- record.fields,
           not MapSet.member?(seen, field.id),
           do: field.name
 
     case missing do
-      [] -> {:ok, values, state}
+      [] -> continue_decoding(buffer, values, state, continuations)
       fields -> error(state, :missing_required_fields, path, fields)
     end
   end
 
-  defp decode_list(state, element_schema, depth, path) do
-    with {:ok, size, element_wire_type, state} <- decode_collection_header(state, path),
-         :ok <- enforce_collection_size(state, size, path),
-         :ok <- ensure_wire_type_matches(state, element_schema, element_wire_type, path) do
-      decode_list_elements(state, element_schema, size, depth + 1, path, 0, [])
-    end
-  end
-
-  defp decode_list_elements(state, _schema, 0, _depth, _path, _index, values) do
-    {:ok, Enum.reverse(values), state}
-  end
-
-  defp decode_list_elements(state, schema, remaining, depth, path, index, values) do
-    with {:ok, value, state} <- decode_value(state, schema, depth, path ++ [index]) do
-      decode_list_elements(state, schema, remaining - 1, depth, path, index + 1, [value | values])
-    end
-  end
-
-  defp decode_collection_header(state, path) do
-    with {:ok, <<header>>, state} <- take(state, 1, path) do
+  defp decode_collection_header(
+         <<header, rest::bits>>,
+         state,
+         path,
+         next,
+         continuations
+       ) do
+    with {:ok, state} <- consume(state, 1, path) do
       compact_size = header >>> 4
       element_wire_type = header &&& 0x0F
 
       with :ok <- validate_wire_type(element_wire_type, :element, state, path) do
         if compact_size == 15 do
-          with {:ok, size, state} <- read_unsigned_varint(state, 5, 0x7FFF_FFFF, path) do
-            {:ok, size, element_wire_type, state}
-          end
+          read_unsigned_varint(
+            rest,
+            state,
+            5,
+            0x7FFF_FFFF,
+            path,
+            {:collection_size, element_wire_type, next},
+            continuations
+          )
         else
-          {:ok, compact_size, element_wire_type, state}
+          resume_collection_header(
+            rest,
+            state,
+            compact_size,
+            element_wire_type,
+            next,
+            continuations
+          )
         end
       end
     end
   end
 
-  defp decode_boolean_element(state, path) do
-    with {:ok, <<value>>, state} <- take(state, 1, path) do
+  defp decode_collection_header(
+         <<buffer::bits>>,
+         state,
+         path,
+         _next,
+         _continuations
+       ) do
+    read_error(state, 1, byte_size(buffer), path)
+  end
+
+  defp resume_collection_header(
+         <<buffer::bits>>,
+         state,
+         size,
+         element_wire_type,
+         {:decode_list, element_schema, depth, path},
+         continuations
+       ) do
+    with :ok <- enforce_collection_size(state, size, path),
+         :ok <- ensure_wire_type_matches(state, element_schema, element_wire_type, path) do
+      decode_list_elements(
+        buffer,
+        state,
+        element_schema,
+        size,
+        depth + 1,
+        path,
+        0,
+        [],
+        continuations
+      )
+    end
+  end
+
+  defp resume_collection_header(
+         <<buffer::bits>>,
+         state,
+         size,
+         element_wire_type,
+         {:skip_collection, depth, path},
+         continuations
+       ) do
+    with :ok <- enforce_collection_size(state, size, path) do
+      skip_collection_elements(
+        buffer,
+        state,
+        size,
+        element_wire_type,
+        depth + 1,
+        path,
+        0,
+        continuations
+      )
+    end
+  end
+
+  defp decode_list_elements(
+         <<buffer::bits>>,
+         state,
+         _schema,
+         0,
+         _depth,
+         _path,
+         _index,
+         values,
+         continuations
+       ) do
+    continue_decoding(buffer, Enum.reverse(values), state, continuations)
+  end
+
+  defp decode_list_elements(
+         <<buffer::bits>>,
+         state,
+         schema,
+         remaining,
+         depth,
+         path,
+         index,
+         values,
+         continuations
+       ) do
+    element_path = path ++ [index]
+
+    with {:ok, state} <- bump_node(state, element_path),
+         :ok <- enforce_depth(state, depth, element_path) do
+      case resolve(schema) do
+        :bool ->
+          decode_list_boolean_element(
+            buffer,
+            state,
+            schema,
+            remaining,
+            depth,
+            path,
+            index,
+            values,
+            element_path,
+            continuations
+          )
+
+        :i8 ->
+          decode_list_i8_element(
+            buffer,
+            state,
+            schema,
+            remaining,
+            depth,
+            path,
+            index,
+            values,
+            element_path,
+            continuations
+          )
+
+        :i16 ->
+          decode_list_integer_element(
+            buffer,
+            state,
+            16,
+            nil,
+            schema,
+            remaining,
+            depth,
+            path,
+            index,
+            values,
+            element_path,
+            continuations
+          )
+
+        :i32 ->
+          decode_list_integer_element(
+            buffer,
+            state,
+            32,
+            nil,
+            schema,
+            remaining,
+            depth,
+            path,
+            index,
+            values,
+            element_path,
+            continuations
+          )
+
+        :i64 ->
+          decode_list_integer_element(
+            buffer,
+            state,
+            64,
+            nil,
+            schema,
+            remaining,
+            depth,
+            path,
+            index,
+            values,
+            element_path,
+            continuations
+          )
+
+        :double ->
+          decode_list_double_element(
+            buffer,
+            state,
+            schema,
+            remaining,
+            depth,
+            path,
+            index,
+            values,
+            element_path,
+            continuations
+          )
+
+        :binary ->
+          decode_list_binary_element(
+            buffer,
+            state,
+            false,
+            schema,
+            remaining,
+            depth,
+            path,
+            index,
+            values,
+            element_path,
+            continuations
+          )
+
+        :string ->
+          decode_list_binary_element(
+            buffer,
+            state,
+            true,
+            schema,
+            remaining,
+            depth,
+            path,
+            index,
+            values,
+            element_path,
+            continuations
+          )
+
+        %Enumeration{} = enumeration ->
+          decode_list_integer_element(
+            buffer,
+            state,
+            32,
+            enumeration,
+            schema,
+            remaining,
+            depth,
+            path,
+            index,
+            values,
+            element_path,
+            continuations
+          )
+
+        nested_schema ->
+          decode_resolved_value(
+            buffer,
+            state,
+            nested_schema,
+            depth,
+            element_path,
+            [
+              {:list_element, schema, remaining - 1, depth, path, index + 1, values}
+              | continuations
+            ]
+          )
+      end
+    end
+  end
+
+  defp decode_list_boolean_element(
+         <<value, rest::bits>>,
+         state,
+         schema,
+         remaining,
+         depth,
+         path,
+         index,
+         values,
+         element_path,
+         continuations
+       ) do
+    with {:ok, state} <- consume(state, 1, element_path) do
       case value do
-        @boolean_true -> {:ok, true, state}
-        @boolean_false -> {:ok, false, state}
+        @boolean_true ->
+          continue_list_element(
+            rest,
+            state,
+            true,
+            schema,
+            remaining,
+            depth,
+            path,
+            index,
+            values,
+            continuations
+          )
+
+        @boolean_false ->
+          continue_list_element(
+            rest,
+            state,
+            false,
+            schema,
+            remaining,
+            depth,
+            path,
+            index,
+            values,
+            continuations
+          )
+
+        other ->
+          error(state, :invalid_boolean, element_path, other)
+      end
+    end
+  end
+
+  defp decode_list_boolean_element(
+         <<buffer::bits>>,
+         state,
+         _schema,
+         _remaining,
+         _depth,
+         _path,
+         _index,
+         _values,
+         element_path,
+         _continuations
+       ) do
+    read_error(state, 1, byte_size(buffer), element_path)
+  end
+
+  defp decode_list_i8_element(
+         <<value::signed-integer-size(8), rest::bits>>,
+         state,
+         schema,
+         remaining,
+         depth,
+         path,
+         index,
+         values,
+         element_path,
+         continuations
+       ) do
+    with {:ok, state} <- consume(state, 1, element_path) do
+      continue_list_element(
+        rest,
+        state,
+        value,
+        schema,
+        remaining,
+        depth,
+        path,
+        index,
+        values,
+        continuations
+      )
+    end
+  end
+
+  defp decode_list_i8_element(
+         <<buffer::bits>>,
+         state,
+         _schema,
+         _remaining,
+         _depth,
+         _path,
+         _index,
+         _values,
+         element_path,
+         _continuations
+       ) do
+    read_error(state, 1, byte_size(buffer), element_path)
+  end
+
+  defp decode_list_integer_element(
+         <<buffer::bits>>,
+         state,
+         bits,
+         enumeration,
+         schema,
+         remaining,
+         depth,
+         path,
+         index,
+         values,
+         element_path,
+         continuations
+       ) do
+    {max_bytes, max_value} = integer_wire_bounds(bits)
+
+    read_list_integer_varint(
+      buffer,
+      state,
+      max_bytes,
+      max_value,
+      0,
+      0,
+      0,
+      bits,
+      enumeration,
+      schema,
+      remaining,
+      depth,
+      path,
+      index,
+      values,
+      element_path,
+      continuations
+    )
+  end
+
+  defp read_list_integer_varint(
+         <<_buffer::bits>>,
+         state,
+         max_bytes,
+         _max_value,
+         count,
+         _shift,
+         _result,
+         _bits,
+         _enumeration,
+         _schema,
+         _remaining,
+         _depth,
+         _path,
+         _index,
+         _values,
+         element_path,
+         _continuations
+       )
+       when count >= max_bytes do
+    error(state, :varint_overflow, element_path, %{max_bytes: max_bytes})
+  end
+
+  defp read_list_integer_varint(
+         <<byte, rest::bits>>,
+         state,
+         max_bytes,
+         max_value,
+         count,
+         shift,
+         result,
+         bits,
+         enumeration,
+         schema,
+         remaining,
+         depth,
+         path,
+         index,
+         values,
+         element_path,
+         continuations
+       ) do
+    with {:ok, state} <- consume(state, 1, element_path) do
+      value = result ||| (byte &&& 0x7F) <<< shift
+
+      cond do
+        value > max_value ->
+          error(state, :varint_overflow, element_path, %{max_value: max_value})
+
+        (byte &&& 0x80) == 0 ->
+          decoded = bxor(value >>> 1, -(value &&& 1))
+
+          if in_signed_range?(decoded, bits) do
+            decoded =
+              if is_nil(enumeration),
+                do: decoded,
+                else: Map.get(enumeration.by_value, decoded, {:unknown, decoded})
+
+            continue_list_element(
+              rest,
+              state,
+              decoded,
+              schema,
+              remaining,
+              depth,
+              path,
+              index,
+              values,
+              continuations
+            )
+          else
+            error(state, :integer_out_of_range, element_path, %{bits: bits, value: decoded})
+          end
+
+        true ->
+          read_list_integer_varint(
+            rest,
+            state,
+            max_bytes,
+            max_value,
+            count + 1,
+            shift + 7,
+            value,
+            bits,
+            enumeration,
+            schema,
+            remaining,
+            depth,
+            path,
+            index,
+            values,
+            element_path,
+            continuations
+          )
+      end
+    end
+  end
+
+  defp read_list_integer_varint(
+         <<>>,
+         state,
+         _max_bytes,
+         _max_value,
+         _count,
+         _shift,
+         _result,
+         _bits,
+         _enumeration,
+         _schema,
+         _remaining,
+         _depth,
+         _path,
+         _index,
+         _values,
+         element_path,
+         _continuations
+       ) do
+    read_error(state, 1, 0, element_path)
+  end
+
+  defp decode_list_double_element(
+         <<value::float-little-size(64), rest::bits>>,
+         state,
+         schema,
+         remaining,
+         depth,
+         path,
+         index,
+         values,
+         element_path,
+         continuations
+       ) do
+    with {:ok, state} <- consume(state, 8, element_path) do
+      continue_list_element(
+        rest,
+        state,
+        value,
+        schema,
+        remaining,
+        depth,
+        path,
+        index,
+        values,
+        continuations
+      )
+    end
+  end
+
+  defp decode_list_double_element(
+         <<bits::unsigned-little-integer-size(64), rest::bits>>,
+         state,
+         schema,
+         remaining,
+         depth,
+         path,
+         index,
+         values,
+         element_path,
+         continuations
+       ) do
+    with {:ok, state} <- consume(state, 8, element_path) do
+      fraction = bits &&& 0x000F_FFFF_FFFF_FFFF
+
+      value =
+        cond do
+          fraction != 0 -> {:nan, bits}
+          bits >>> 63 == 0 -> :positive_infinity
+          true -> :negative_infinity
+        end
+
+      continue_list_element(
+        rest,
+        state,
+        value,
+        schema,
+        remaining,
+        depth,
+        path,
+        index,
+        values,
+        continuations
+      )
+    end
+  end
+
+  defp decode_list_double_element(
+         <<buffer::bits>>,
+         state,
+         _schema,
+         _remaining,
+         _depth,
+         _path,
+         _index,
+         _values,
+         element_path,
+         _continuations
+       ) do
+    read_error(state, 8, byte_size(buffer), element_path)
+  end
+
+  defp decode_list_binary_element(
+         <<buffer::bits>>,
+         state,
+         string?,
+         schema,
+         remaining,
+         depth,
+         path,
+         index,
+         values,
+         element_path,
+         continuations
+       ) do
+    read_list_binary_size(
+      buffer,
+      state,
+      0,
+      0,
+      0,
+      string?,
+      schema,
+      remaining,
+      depth,
+      path,
+      index,
+      values,
+      element_path,
+      continuations
+    )
+  end
+
+  defp read_list_binary_size(
+         <<_buffer::bits>>,
+         state,
+         count,
+         _shift,
+         _result,
+         _string?,
+         _schema,
+         _remaining,
+         _depth,
+         _path,
+         _index,
+         _values,
+         element_path,
+         _continuations
+       )
+       when count >= 5 do
+    error(state, :varint_overflow, element_path, %{max_bytes: 5})
+  end
+
+  defp read_list_binary_size(
+         <<byte, rest::bits>>,
+         state,
+         count,
+         shift,
+         result,
+         string?,
+         schema,
+         remaining,
+         depth,
+         path,
+         index,
+         values,
+         element_path,
+         continuations
+       ) do
+    with {:ok, state} <- consume(state, 1, element_path) do
+      size = result ||| (byte &&& 0x7F) <<< shift
+
+      cond do
+        size > 0x7FFF_FFFF ->
+          error(state, :varint_overflow, element_path, %{max_value: 0x7FFF_FFFF})
+
+        (byte &&& 0x80) == 0 ->
+          with :ok <- enforce_binary_size(state, size, element_path) do
+            decode_list_binary_content(
+              rest,
+              state,
+              size,
+              string?,
+              schema,
+              remaining,
+              depth,
+              path,
+              index,
+              values,
+              element_path,
+              continuations
+            )
+          end
+
+        true ->
+          read_list_binary_size(
+            rest,
+            state,
+            count + 1,
+            shift + 7,
+            size,
+            string?,
+            schema,
+            remaining,
+            depth,
+            path,
+            index,
+            values,
+            element_path,
+            continuations
+          )
+      end
+    end
+  end
+
+  defp read_list_binary_size(
+         <<>>,
+         state,
+         _count,
+         _shift,
+         _result,
+         _string?,
+         _schema,
+         _remaining,
+         _depth,
+         _path,
+         _index,
+         _values,
+         element_path,
+         _continuations
+       ) do
+    read_error(state, 1, 0, element_path)
+  end
+
+  defp decode_list_binary_content(
+         <<buffer::bits>>,
+         state,
+         size,
+         string?,
+         schema,
+         remaining,
+         depth,
+         path,
+         index,
+         values,
+         element_path,
+         continuations
+       ) do
+    cond do
+      state.offset + size > state.limits.max_bytes ->
+        error(state, :byte_limit, element_path, %{limit: state.limits.max_bytes})
+
+      byte_size(buffer) < size ->
+        error(state, :truncated, element_path, %{needed: size, available: byte_size(buffer)})
+
+      true ->
+        <<value::binary-size(^size), rest::bits>> = buffer
+        state = %{state | offset: state.offset + size}
+
+        with :ok <- maybe_validate_utf8(state, value, string?, element_path) do
+          continue_list_element(
+            rest,
+            state,
+            value,
+            schema,
+            remaining,
+            depth,
+            path,
+            index,
+            values,
+            continuations
+          )
+        end
+    end
+  end
+
+  defp continue_list_element(
+         <<buffer::bits>>,
+         state,
+         value,
+         schema,
+         remaining,
+         depth,
+         path,
+         index,
+         values,
+         continuations
+       ) do
+    decode_list_elements(
+      buffer,
+      state,
+      schema,
+      remaining - 1,
+      depth,
+      path,
+      index + 1,
+      [value | values],
+      continuations
+    )
+  end
+
+  defp decode_boolean_element(<<value, rest::bits>>, state, path, continuations) do
+    with {:ok, state} <- consume(state, 1, path) do
+      case value do
+        @boolean_true -> continue_decoding(rest, true, state, continuations)
+        @boolean_false -> continue_decoding(rest, false, state, continuations)
         other -> error(state, :invalid_boolean, path, other)
       end
     end
   end
 
-  defp decode_i8(state, path) do
-    with {:ok, <<value::signed-integer-size(8)>>, state} <- take(state, 1, path) do
-      {:ok, value, state}
+  defp decode_boolean_element(<<buffer::bits>>, state, path, _continuations) do
+    read_error(state, 1, byte_size(buffer), path)
+  end
+
+  defp decode_i8(<<value::signed-integer-size(8), rest::bits>>, state, path, continuations) do
+    with {:ok, state} <- consume(state, 1, path) do
+      continue_decoding(rest, value, state, continuations)
     end
   end
 
-  defp decode_signed_integer(state, bits, path) do
+  defp decode_i8(<<buffer::bits>>, state, path, _continuations) do
+    read_error(state, 1, byte_size(buffer), path)
+  end
+
+  defp decode_signed_integer(<<buffer::bits>>, state, bits, path, continuations) do
     {max_bytes, max_unsigned} = integer_wire_bounds(bits)
 
-    with {:ok, unsigned, state} <-
-           read_unsigned_varint(state, max_bytes, max_unsigned, path) do
-      value = bxor(unsigned >>> 1, -(unsigned &&& 1))
+    read_unsigned_varint(
+      buffer,
+      state,
+      max_bytes,
+      max_unsigned,
+      path,
+      {:signed_integer, bits},
+      continuations
+    )
+  end
 
-      if in_signed_range?(value, bits) do
-        {:ok, value, state}
-      else
-        error(state, :integer_out_of_range, path, %{bits: bits, value: value})
-      end
+  defp decode_enumeration(
+         <<buffer::bits>>,
+         state,
+         %Enumeration{} = enumeration,
+         path,
+         continuations
+       ) do
+    read_unsigned_varint(
+      buffer,
+      state,
+      5,
+      0xFFFF_FFFF,
+      path,
+      {:enumeration, enumeration},
+      continuations
+    )
+  end
+
+  defp decode_double(<<value::float-little-size(64), rest::bits>>, state, path, continuations) do
+    with {:ok, state} <- consume(state, 8, path) do
+      continue_decoding(rest, value, state, continuations)
     end
   end
 
-  defp decode_enumeration(state, %Enumeration{} = enumeration, path) do
-    with {:ok, value, state} <- decode_signed_integer(state, 32, path) do
-      {:ok, Map.get(enumeration.by_value, value, {:unknown, value}), state}
-    end
-  end
-
-  defp decode_double(state, path) do
-    with {:ok, <<bits::unsigned-little-integer-size(64)>> = encoded, state} <-
-           take(state, 8, path) do
-      exponent = bits >>> 52 &&& 0x7FF
+  defp decode_double(
+         <<bits::unsigned-little-integer-size(64), rest::bits>>,
+         state,
+         path,
+         continuations
+       ) do
+    with {:ok, state} <- consume(state, 8, path) do
       fraction = bits &&& 0x000F_FFFF_FFFF_FFFF
 
       value =
         cond do
-          exponent != 0x7FF ->
-            <<number::float-little-size(64)>> = encoded
-            number
-
-          fraction != 0 ->
-            {:nan, bits}
-
-          bits >>> 63 == 0 ->
-            :positive_infinity
-
-          true ->
-            :negative_infinity
+          fraction != 0 -> {:nan, bits}
+          bits >>> 63 == 0 -> :positive_infinity
+          true -> :negative_infinity
         end
 
-      {:ok, value, state}
+      continue_decoding(rest, value, state, continuations)
     end
   end
 
-  defp decode_binary(state, string?, path) do
-    with {:ok, size, state} <- read_unsigned_varint(state, 5, 0x7FFF_FFFF, path),
-         :ok <- enforce_binary_size(state, size, path),
-         {:ok, value, state} <- take(state, size, path),
-         :ok <- maybe_validate_utf8(state, value, string?, path) do
-      {:ok, value, state}
+  defp decode_double(<<buffer::bits>>, state, path, _continuations) do
+    read_error(state, 8, byte_size(buffer), path)
+  end
+
+  defp decode_binary(<<buffer::bits>>, state, string?, path, continuations) do
+    read_unsigned_varint(
+      buffer,
+      state,
+      5,
+      0x7FFF_FFFF,
+      path,
+      {:binary_size, string?, path},
+      continuations
+    )
+  end
+
+  defp decode_binary_content(
+         <<buffer::bits>>,
+         state,
+         size,
+         string?,
+         path,
+         continuations
+       ) do
+    cond do
+      state.offset + size > state.limits.max_bytes ->
+        error(state, :byte_limit, path, %{limit: state.limits.max_bytes})
+
+      byte_size(buffer) < size ->
+        error(state, :truncated, path, %{needed: size, available: byte_size(buffer)})
+
+      true ->
+        <<value::binary-size(^size), rest::bits>> = buffer
+        state = %{state | offset: state.offset + size}
+
+        with :ok <- maybe_validate_utf8(state, value, string?, path) do
+          continue_decoding(rest, value, state, continuations)
+        end
     end
   end
 
-  defp read_unsigned_varint(state, max_bytes, max_value, path) do
-    read_unsigned_varint(state, max_bytes, max_value, path, 0, 0, 0)
+  defp read_unsigned_varint(
+         <<buffer::bits>>,
+         state,
+         max_bytes,
+         max_value,
+         path,
+         next,
+         continuations
+       ) do
+    read_unsigned_varint(
+      buffer,
+      state,
+      max_bytes,
+      max_value,
+      path,
+      0,
+      0,
+      0,
+      next,
+      continuations
+    )
   end
 
-  defp read_unsigned_varint(state, max_bytes, max_value, path, count, shift, result) do
-    if count >= max_bytes do
-      error(state, :varint_overflow, path, %{max_bytes: max_bytes})
-    else
-      with {:ok, <<byte>>, state} <- take(state, 1, path) do
-        value = result ||| (byte &&& 0x7F) <<< shift
+  defp read_unsigned_varint(
+         <<_buffer::bits>>,
+         state,
+         max_bytes,
+         _max_value,
+         path,
+         count,
+         _shift,
+         _result,
+         _next,
+         _continuations
+       )
+       when count >= max_bytes do
+    error(state, :varint_overflow, path, %{max_bytes: max_bytes})
+  end
 
-        cond do
-          value > max_value ->
-            error(state, :varint_overflow, path, %{max_value: max_value})
+  defp read_unsigned_varint(
+         <<byte, rest::bits>>,
+         state,
+         max_bytes,
+         max_value,
+         path,
+         count,
+         shift,
+         result,
+         next,
+         continuations
+       ) do
+    with {:ok, state} <- consume(state, 1, path) do
+      value = result ||| (byte &&& 0x7F) <<< shift
 
-          (byte &&& 0x80) == 0 ->
-            {:ok, value, state}
+      cond do
+        value > max_value ->
+          error(state, :varint_overflow, path, %{max_value: max_value})
 
-          true ->
-            read_unsigned_varint(state, max_bytes, max_value, path, count + 1, shift + 7, value)
-        end
+        (byte &&& 0x80) == 0 ->
+          resume_varint(rest, value, state, next, continuations)
+
+        true ->
+          read_unsigned_varint(
+            rest,
+            state,
+            max_bytes,
+            max_value,
+            path,
+            count + 1,
+            shift + 7,
+            value,
+            next,
+            continuations
+          )
       end
     end
   end
 
-  defp skip_wire_value(state, wire_type, context, depth, path) do
+  defp read_unsigned_varint(
+         <<>>,
+         state,
+         _max_bytes,
+         _max_value,
+         path,
+         _count,
+         _shift,
+         _result,
+         _next,
+         _continuations
+       ) do
+    read_error(state, 1, 0, path)
+  end
+
+  defp resume_varint(
+         <<buffer::bits>>,
+         unsigned,
+         state,
+         {:signed_integer, bits},
+         continuations
+       ) do
+    with {:ok, value} <- decode_zigzag(unsigned, bits, state, []) do
+      continue_decoding(buffer, value, state, continuations)
+    end
+  end
+
+  defp resume_varint(
+         <<buffer::bits>>,
+         unsigned,
+         state,
+         {:enumeration, %Enumeration{} = enumeration},
+         continuations
+       ) do
+    with {:ok, value} <- decode_zigzag(unsigned, 32, state, []) do
+      continue_decoding(
+        buffer,
+        Map.get(enumeration.by_value, value, {:unknown, value}),
+        state,
+        continuations
+      )
+    end
+  end
+
+  defp resume_varint(
+         <<buffer::bits>>,
+         unsigned,
+         state,
+         {:record_field_id, record, wire_type, depth, path, values, seen, union_value},
+         continuations
+       ) do
+    with {:ok, field_id} <- decode_zigzag(unsigned, 16, state, path) do
+      decode_record_field(
+        buffer,
+        state,
+        record,
+        field_id,
+        wire_type,
+        depth,
+        path,
+        values,
+        seen,
+        union_value,
+        continuations
+      )
+    end
+  end
+
+  defp resume_varint(
+         <<buffer::bits>>,
+         size,
+         state,
+         {:collection_size, element_wire_type, next},
+         continuations
+       ) do
+    resume_collection_header(buffer, state, size, element_wire_type, next, continuations)
+  end
+
+  defp resume_varint(
+         <<buffer::bits>>,
+         size,
+         state,
+         {:binary_size, string?, path},
+         continuations
+       ) do
+    with :ok <- enforce_binary_size(state, size, path) do
+      decode_binary_content(buffer, state, size, string?, path, continuations)
+    end
+  end
+
+  defp resume_varint(<<buffer::bits>>, _value, state, :skip_value, continuations) do
+    continue_decoding(buffer, :skipped, state, continuations)
+  end
+
+  defp resume_varint(
+         <<buffer::bits>>,
+         size,
+         state,
+         {:skip_binary, path},
+         continuations
+       ) do
+    with :ok <- enforce_binary_size(state, size, path) do
+      skip_bytes(buffer, state, size, path, continuations)
+    end
+  end
+
+  defp resume_varint(
+         <<buffer::bits>>,
+         size,
+         state,
+         {:skip_map, depth, path},
+         continuations
+       ) do
+    with :ok <- enforce_collection_size(state, size, path) do
+      if size == 0 do
+        continue_decoding(buffer, :skipped, state, continuations)
+      else
+        skip_map_types(buffer, state, size, depth, path, continuations)
+      end
+    end
+  end
+
+  defp resume_varint(
+         <<buffer::bits>>,
+         unsigned,
+         state,
+         {:skip_struct_field_id, wire_type, depth, path},
+         continuations
+       ) do
+    with {:ok, field_id} <- decode_zigzag(unsigned, 16, state, path) do
+      skip_struct_field(
+        buffer,
+        state,
+        field_id,
+        wire_type,
+        depth,
+        path,
+        continuations
+      )
+    end
+  end
+
+  defp decode_zigzag(unsigned, bits, state, path) do
+    value = bxor(unsigned >>> 1, -(unsigned &&& 1))
+
+    if in_signed_range?(value, bits) do
+      {:ok, value}
+    else
+      error(state, :integer_out_of_range, path, %{bits: bits, value: value})
+    end
+  end
+
+  defp skip_wire_value(
+         <<buffer::bits>>,
+         state,
+         wire_type,
+         context,
+         depth,
+         path,
+         continuations
+       ) do
     with {:ok, state} <- bump_node(state, path),
          :ok <- enforce_depth(state, depth, path) do
       case wire_type do
-        type when type in [@boolean_true, @boolean_false] -> skip_boolean(state, context, path)
-        @i8 -> skip_bytes(state, 1, path)
-        @i16 -> skip_varint(state, 3, 0xFFFF, path)
-        @i32 -> skip_varint(state, 5, 0xFFFF_FFFF, path)
-        @i64 -> skip_varint(state, 10, 0xFFFF_FFFF_FFFF_FFFF, path)
-        @double -> skip_bytes(state, 8, path)
-        @binary -> skip_binary(state, path)
-        type when type in [@list, @set] -> skip_collection(state, depth, path)
-        @map -> skip_map(state, depth, path)
-        @struct -> skip_struct(state, depth, path)
-        @uuid -> skip_bytes(state, 16, path)
+        type when type in [@boolean_true, @boolean_false] ->
+          skip_boolean(buffer, state, context, path, continuations)
+
+        @i8 ->
+          skip_bytes(buffer, state, 1, path, continuations)
+
+        @i16 ->
+          read_unsigned_varint(buffer, state, 3, 0xFFFF, path, :skip_value, continuations)
+
+        @i32 ->
+          read_unsigned_varint(
+            buffer,
+            state,
+            5,
+            0xFFFF_FFFF,
+            path,
+            :skip_value,
+            continuations
+          )
+
+        @i64 ->
+          read_unsigned_varint(
+            buffer,
+            state,
+            10,
+            0xFFFF_FFFF_FFFF_FFFF,
+            path,
+            :skip_value,
+            continuations
+          )
+
+        @double ->
+          skip_bytes(buffer, state, 8, path, continuations)
+
+        @binary ->
+          read_unsigned_varint(
+            buffer,
+            state,
+            5,
+            0x7FFF_FFFF,
+            path,
+            {:skip_binary, path},
+            continuations
+          )
+
+        type when type in [@list, @set] ->
+          decode_collection_header(
+            buffer,
+            state,
+            path,
+            {:skip_collection, depth, path},
+            continuations
+          )
+
+        @map ->
+          read_unsigned_varint(
+            buffer,
+            state,
+            5,
+            0x7FFF_FFFF,
+            path,
+            {:skip_map, depth, path},
+            continuations
+          )
+
+        @struct ->
+          skip_struct_fields(buffer, state, depth, path, 0, continuations)
+
+        @uuid ->
+          skip_bytes(buffer, state, 16, path, continuations)
       end
     end
   end
 
-  defp skip_boolean(state, :field, _path), do: {:ok, state}
+  defp skip_boolean(<<buffer::bits>>, state, :field, _path, continuations) do
+    continue_decoding(buffer, :skipped, state, continuations)
+  end
 
-  defp skip_boolean(state, :element, path) do
-    with {:ok, <<value>>, state} <- take(state, 1, path) do
+  defp skip_boolean(<<value, rest::bits>>, state, :element, path, continuations) do
+    with {:ok, state} <- consume(state, 1, path) do
       if value in [@boolean_true, @boolean_false] do
-        {:ok, state}
+        continue_decoding(rest, :skipped, state, continuations)
       else
         error(state, :invalid_boolean, path, value)
       end
     end
   end
 
-  defp skip_bytes(state, size, path) do
-    with {:ok, _bytes, state} <- take(state, size, path), do: {:ok, state}
+  defp skip_boolean(<<buffer::bits>>, state, :element, path, _continuations) do
+    read_error(state, 1, byte_size(buffer), path)
   end
 
-  defp skip_varint(state, max_bytes, max_value, path) do
-    with {:ok, _value, state} <- read_unsigned_varint(state, max_bytes, max_value, path),
-         do: {:ok, state}
-  end
+  defp skip_bytes(<<buffer::bits>>, state, size, path, continuations) do
+    cond do
+      state.offset + size > state.limits.max_bytes ->
+        error(state, :byte_limit, path, %{limit: state.limits.max_bytes})
 
-  defp skip_binary(state, path) do
-    with {:ok, size, state} <- read_unsigned_varint(state, 5, 0x7FFF_FFFF, path),
-         :ok <- enforce_binary_size(state, size, path),
-         {:ok, _value, state} <- take(state, size, path) do
-      {:ok, state}
+      byte_size(buffer) < size ->
+        error(state, :truncated, path, %{needed: size, available: byte_size(buffer)})
+
+      true ->
+        <<_::binary-size(^size), rest::bits>> = buffer
+        state = %{state | offset: state.offset + size}
+        continue_decoding(rest, :skipped, state, continuations)
     end
   end
 
-  defp skip_collection(state, depth, path) do
-    with {:ok, size, wire_type, state} <- decode_collection_header(state, path),
-         :ok <- enforce_collection_size(state, size, path) do
-      skip_collection_elements(state, size, wire_type, depth + 1, path, 0)
-    end
+  defp skip_collection_elements(
+         <<buffer::bits>>,
+         state,
+         0,
+         _wire_type,
+         _depth,
+         _path,
+         _index,
+         continuations
+       ) do
+    continue_decoding(buffer, :skipped, state, continuations)
   end
 
-  defp skip_collection_elements(state, 0, _wire_type, _depth, _path, _index), do: {:ok, state}
-
-  defp skip_collection_elements(state, remaining, wire_type, depth, path, index) do
-    with {:ok, state} <-
-           skip_wire_value(state, wire_type, :element, depth, path ++ [index]) do
-      skip_collection_elements(state, remaining - 1, wire_type, depth, path, index + 1)
-    end
+  defp skip_collection_elements(
+         <<buffer::bits>>,
+         state,
+         remaining,
+         wire_type,
+         depth,
+         path,
+         index,
+         continuations
+       ) do
+    skip_wire_value(
+      buffer,
+      state,
+      wire_type,
+      :element,
+      depth,
+      path ++ [index],
+      [
+        {:skip_collection_element, remaining - 1, wire_type, depth, path, index + 1}
+        | continuations
+      ]
+    )
   end
 
-  defp skip_map(state, depth, path) do
-    with {:ok, size, state} <- read_unsigned_varint(state, 5, 0x7FFF_FFFF, path),
-         :ok <- enforce_collection_size(state, size, path) do
-      if size == 0 do
-        {:ok, state}
-      else
-        with {:ok, <<types>>, state} <- take(state, 1, path),
-             key_type = types >>> 4,
-             value_type = types &&& 0x0F,
-             :ok <- validate_wire_type(key_type, :element, state, path),
-             :ok <- validate_wire_type(value_type, :element, state, path) do
-          skip_map_entries(state, size, key_type, value_type, depth + 1, path, 0)
-        end
+  defp skip_map_types(
+         <<types, rest::bits>>,
+         state,
+         size,
+         depth,
+         path,
+         continuations
+       ) do
+    with {:ok, state} <- consume(state, 1, path) do
+      key_type = types >>> 4
+      value_type = types &&& 0x0F
+
+      with :ok <- validate_wire_type(key_type, :element, state, path),
+           :ok <- validate_wire_type(value_type, :element, state, path) do
+        skip_map_entries(
+          rest,
+          state,
+          size,
+          key_type,
+          value_type,
+          depth + 1,
+          path,
+          0,
+          continuations
+        )
       end
     end
   end
 
-  defp skip_map_entries(state, 0, _key_type, _value_type, _depth, _path, _index),
-    do: {:ok, state}
-
-  defp skip_map_entries(state, remaining, key_type, value_type, depth, path, index) do
-    with {:ok, state} <-
-           skip_wire_value(state, key_type, :element, depth, path ++ [index, :key]),
-         {:ok, state} <-
-           skip_wire_value(state, value_type, :element, depth, path ++ [index, :value]) do
-      skip_map_entries(state, remaining - 1, key_type, value_type, depth, path, index + 1)
-    end
+  defp skip_map_types(
+         <<buffer::bits>>,
+         state,
+         _size,
+         _depth,
+         path,
+         _continuations
+       ) do
+    read_error(state, 1, byte_size(buffer), path)
   end
 
-  defp skip_struct(state, depth, path) do
-    skip_struct_fields(state, depth, path, 0)
+  defp skip_map_entries(
+         <<buffer::bits>>,
+         state,
+         0,
+         _key_type,
+         _value_type,
+         _depth,
+         _path,
+         _index,
+         continuations
+       ) do
+    continue_decoding(buffer, :skipped, state, continuations)
   end
 
-  defp skip_struct_fields(state, depth, path, last_id) do
-    with {:ok, <<header>>, state} <- take(state, 1, path) do
+  defp skip_map_entries(
+         <<buffer::bits>>,
+         state,
+         remaining,
+         key_type,
+         value_type,
+         depth,
+         path,
+         index,
+         continuations
+       ) do
+    skip_wire_value(
+      buffer,
+      state,
+      key_type,
+      :element,
+      depth,
+      path ++ [index, :key],
+      [
+        {:skip_map_key, remaining, key_type, value_type, depth, path, index}
+        | continuations
+      ]
+    )
+  end
+
+  defp skip_struct_fields(
+         <<header, rest::bits>>,
+         state,
+         depth,
+         path,
+         last_id,
+         continuations
+       ) do
+    with {:ok, state} <- consume(state, 1, path) do
       if header == @stop do
-        {:ok, state}
+        continue_decoding(rest, :skipped, state, continuations)
       else
         delta = header >>> 4
         wire_type = header &&& 0x0F
 
-        with :ok <- validate_wire_type(wire_type, :field, state, path),
-             {:ok, field_id, state} <- decode_field_id(state, delta, last_id, path),
-             {:ok, state} <-
-               skip_wire_value(state, wire_type, :field, depth + 1, path ++ [{:field, field_id}]) do
-          skip_struct_fields(state, depth, path, field_id)
+        with :ok <- validate_wire_type(wire_type, :field, state, path) do
+          continue_skip_struct_field_id(
+            rest,
+            state,
+            delta,
+            last_id,
+            wire_type,
+            depth,
+            path,
+            continuations
+          )
         end
       end
     end
+  end
+
+  defp skip_struct_fields(
+         <<buffer::bits>>,
+         state,
+         _depth,
+         path,
+         _last_id,
+         _continuations
+       ) do
+    read_error(state, 1, byte_size(buffer), path)
+  end
+
+  defp continue_skip_struct_field_id(
+         <<buffer::bits>>,
+         state,
+         0,
+         _last_id,
+         wire_type,
+         depth,
+         path,
+         continuations
+       ) do
+    read_unsigned_varint(
+      buffer,
+      state,
+      3,
+      0xFFFF,
+      path,
+      {:skip_struct_field_id, wire_type, depth, path},
+      continuations
+    )
+  end
+
+  defp continue_skip_struct_field_id(
+         <<buffer::bits>>,
+         state,
+         delta,
+         last_id,
+         wire_type,
+         depth,
+         path,
+         continuations
+       ) do
+    field_id = last_id + delta
+
+    if in_signed_range?(field_id, 16) do
+      skip_struct_field(
+        buffer,
+        state,
+        field_id,
+        wire_type,
+        depth,
+        path,
+        continuations
+      )
+    else
+      error(state, :field_id_out_of_range, path, field_id)
+    end
+  end
+
+  defp skip_struct_field(
+         <<buffer::bits>>,
+         state,
+         field_id,
+         wire_type,
+         depth,
+         path,
+         continuations
+       ) do
+    skip_wire_value(
+      buffer,
+      state,
+      wire_type,
+      :field,
+      depth + 1,
+      path ++ [{:field, field_id}],
+      [{:skip_struct_field, depth, path, field_id} | continuations]
+    )
+  end
+
+  defp continue_decoding(<<rest::bits>>, value, _state, []) do
+    {:ok, value, rest}
+  end
+
+  defp continue_decoding(
+         <<buffer::bits>>,
+         value,
+         state,
+         [
+           {:record_field, record, field_id, field, depth, path, values, seen, union_value}
+           | continuations
+         ]
+       ) do
+    seen = MapSet.put(seen, field_id)
+
+    {values, union_value} =
+      if record.union? do
+        {values, {field.name, value}}
+      else
+        {Map.put(values, field.name, value), union_value}
+      end
+
+    decode_record_fields(
+      buffer,
+      state,
+      record,
+      depth,
+      path,
+      field_id,
+      values,
+      seen,
+      union_value,
+      continuations
+    )
+  end
+
+  defp continue_decoding(
+         <<buffer::bits>>,
+         :skipped,
+         state,
+         [
+           {:unknown_record_field, record, field_id, wire_type, depth, path, values, seen,
+            union_value}
+           | continuations
+         ]
+       ) do
+    union_value =
+      if record.union?,
+        do: {:unknown, field_id, wire_type_name(wire_type)},
+        else: union_value
+
+    decode_record_fields(
+      buffer,
+      state,
+      record,
+      depth,
+      path,
+      field_id,
+      values,
+      seen,
+      union_value,
+      continuations
+    )
+  end
+
+  defp continue_decoding(
+         <<buffer::bits>>,
+         value,
+         state,
+         [
+           {:list_element, schema, remaining, depth, path, index, values}
+           | continuations
+         ]
+       ) do
+    decode_list_elements(
+      buffer,
+      state,
+      schema,
+      remaining,
+      depth,
+      path,
+      index,
+      [value | values],
+      continuations
+    )
+  end
+
+  defp continue_decoding(
+         <<buffer::bits>>,
+         :skipped,
+         state,
+         [
+           {:skip_collection_element, remaining, wire_type, depth, path, index}
+           | continuations
+         ]
+       ) do
+    skip_collection_elements(
+      buffer,
+      state,
+      remaining,
+      wire_type,
+      depth,
+      path,
+      index,
+      continuations
+    )
+  end
+
+  defp continue_decoding(
+         <<buffer::bits>>,
+         :skipped,
+         state,
+         [
+           {:skip_map_key, remaining, key_type, value_type, depth, path, index}
+           | continuations
+         ]
+       ) do
+    skip_wire_value(
+      buffer,
+      state,
+      value_type,
+      :element,
+      depth,
+      path ++ [index, :value],
+      [
+        {:skip_map_value, remaining, key_type, value_type, depth, path, index}
+        | continuations
+      ]
+    )
+  end
+
+  defp continue_decoding(
+         <<buffer::bits>>,
+         :skipped,
+         state,
+         [
+           {:skip_map_value, remaining, key_type, value_type, depth, path, index}
+           | continuations
+         ]
+       ) do
+    skip_map_entries(
+      buffer,
+      state,
+      remaining - 1,
+      key_type,
+      value_type,
+      depth,
+      path,
+      index + 1,
+      continuations
+    )
+  end
+
+  defp continue_decoding(
+         <<buffer::bits>>,
+         :skipped,
+         state,
+         [{:skip_struct_field, depth, path, field_id} | continuations]
+       ) do
+    skip_struct_fields(buffer, state, depth, path, field_id, continuations)
   end
 
   defp encode_value(value, schema, limits, depth, path) do
@@ -894,17 +2441,19 @@ defmodule Parxuet.Thrift.Compact do
     end
   end
 
-  defp take(%State{} = state, size, path) when is_integer(size) and size >= 0 do
-    cond do
-      state.offset + size > state.limits.max_bytes ->
-        error(state, :byte_limit, path, %{limit: state.limits.max_bytes})
+  defp consume(%State{} = state, size, path) when is_integer(size) and size >= 0 do
+    if state.offset + size <= state.limits.max_bytes do
+      {:ok, %{state | offset: state.offset + size}}
+    else
+      error(state, :byte_limit, path, %{limit: state.limits.max_bytes})
+    end
+  end
 
-      byte_size(state.rest) < size ->
-        error(state, :truncated, path, %{needed: size, available: byte_size(state.rest)})
-
-      true ->
-        <<value::binary-size(^size), rest::binary>> = state.rest
-        {:ok, value, %{state | rest: rest, offset: state.offset + size}}
+  defp read_error(%State{} = state, size, available, path) do
+    if state.offset + size > state.limits.max_bytes do
+      error(state, :byte_limit, path, %{limit: state.limits.max_bytes})
+    else
+      error(state, :truncated, path, %{needed: size, available: available})
     end
   end
 
