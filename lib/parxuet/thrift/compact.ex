@@ -4,6 +4,11 @@ defmodule Parxuet.Thrift.Compact do
   import Bitwise
 
   alias Parxuet.Thrift.Error
+  alias Parxuet.Thrift.Compiled
+  alias Parxuet.Thrift.Compiled.Enumeration, as: CompiledEnumeration
+  alias Parxuet.Thrift.Compiled.Field, as: CompiledField
+  alias Parxuet.Thrift.Compiled.Reference, as: CompiledReference
+  alias Parxuet.Thrift.Compiled.Record, as: CompiledRecord
   alias Parxuet.Thrift.Schema.Enumeration
   alias Parxuet.Thrift.Schema.Field
   alias Parxuet.Thrift.Schema.Record
@@ -129,6 +134,9 @@ defmodule Parxuet.Thrift.Compact do
       %Enumeration{} = enumeration ->
         decode_enumeration(buffer, state, enumeration, path, continuations)
 
+      %CompiledEnumeration{} = enumeration ->
+        decode_enumeration(buffer, state, enumeration, path, continuations)
+
       %Record{} = record ->
         decode_record_fields(
           buffer,
@@ -139,6 +147,20 @@ defmodule Parxuet.Thrift.Compact do
           0,
           %{},
           MapSet.new(),
+          nil,
+          continuations
+        )
+
+      %CompiledRecord{} = record ->
+        decode_record_fields(
+          buffer,
+          state,
+          record,
+          depth,
+          path,
+          0,
+          [],
+          0,
           nil,
           continuations
         )
@@ -262,7 +284,7 @@ defmodule Parxuet.Thrift.Compact do
   defp decode_record_field(
          <<buffer::bits>>,
          state,
-         %Record{} = record,
+         record,
          field_id,
          wire_type,
          depth,
@@ -272,24 +294,25 @@ defmodule Parxuet.Thrift.Compact do
          union_value,
          continuations
        ) do
-    case record.fields_by_id do
-      %{^field_id => %Field{} = field} ->
+    case record_field(record, field_id) do
+      %{} = field ->
         field_path = path ++ [field.name]
+        field_schema = resolve(field.type)
 
         cond do
-          MapSet.member?(seen, field_id) ->
+          seen_field?(seen, field) ->
             error(state, :duplicate_field, field_path, field_id)
 
-          not wire_type_matches?(field.type, wire_type) ->
+          not wire_type_matches?(field_schema, wire_type) ->
             error(state, :type_mismatch, field_path, %{
-              expected: wire_type_name(wire_type_for(field.type)),
+              expected: wire_type_name(wire_type_for(field_schema)),
               actual: wire_type_name(wire_type)
             })
 
           record.union? and not is_nil(union_value) ->
             error(state, :multiple_union_fields, path, [union_tag(union_value), field.name])
 
-          resolve(field.type) == :bool ->
+          field_schema == :bool ->
             with {:ok, state} <- bump_node(state, field_path),
                  :ok <- enforce_depth(state, depth + 1, field_path) do
               continue_decoding(
@@ -307,7 +330,7 @@ defmodule Parxuet.Thrift.Compact do
             decode_value(
               buffer,
               state,
-              field.type,
+              field_schema,
               depth + 1,
               field_path,
               [
@@ -317,7 +340,7 @@ defmodule Parxuet.Thrift.Compact do
             )
         end
 
-      %{} ->
+      nil ->
         if record.union? and not is_nil(union_value) do
           error(state, :multiple_union_fields, path, [
             union_tag(union_value),
@@ -357,6 +380,19 @@ defmodule Parxuet.Thrift.Compact do
   defp finish_record(
          <<buffer::bits>>,
          state,
+         %CompiledRecord{union?: true},
+         _path,
+         _values,
+         _seen,
+         union_value,
+         continuations
+       ) do
+    continue_decoding(buffer, union_value, state, continuations)
+  end
+
+  defp finish_record(
+         <<buffer::bits>>,
+         state,
          %Record{} = record,
          path,
          values,
@@ -372,6 +408,28 @@ defmodule Parxuet.Thrift.Compact do
     case missing do
       [] -> continue_decoding(buffer, values, state, continuations)
       fields -> error(state, :missing_required_fields, path, fields)
+    end
+  end
+
+  defp finish_record(
+         <<buffer::bits>>,
+         state,
+         %CompiledRecord{} = record,
+         path,
+         values,
+         seen,
+         _union_value,
+         continuations
+       ) do
+    if (seen &&& record.required_mask) == record.required_mask do
+      continue_decoding(buffer, Map.new(values), state, continuations)
+    else
+      missing =
+        for %CompiledField{required?: true} = field <- record.fields,
+            (seen &&& field.bit) == 0,
+            do: field.name
+
+      error(state, :missing_required_fields, path, missing)
     end
   end
 
@@ -429,6 +487,8 @@ defmodule Parxuet.Thrift.Compact do
          {:decode_list, element_schema, depth, path},
          continuations
        ) do
+    element_schema = resolve(element_schema)
+
     with :ok <- enforce_collection_size(state, size, path),
          :ok <- ensure_wire_type_matches(state, element_schema, element_wire_type, path) do
       decode_list_elements(
@@ -618,6 +678,22 @@ defmodule Parxuet.Thrift.Compact do
           )
 
         %Enumeration{} = enumeration ->
+          decode_list_integer_element(
+            buffer,
+            state,
+            32,
+            enumeration,
+            schema,
+            remaining,
+            depth,
+            path,
+            index,
+            values,
+            element_path,
+            continuations
+          )
+
+        %CompiledEnumeration{} = enumeration ->
           decode_list_integer_element(
             buffer,
             state,
@@ -1192,7 +1268,7 @@ defmodule Parxuet.Thrift.Compact do
   defp decode_enumeration(
          <<buffer::bits>>,
          state,
-         %Enumeration{} = enumeration,
+         enumeration,
          path,
          continuations
        ) do
@@ -1353,7 +1429,7 @@ defmodule Parxuet.Thrift.Compact do
          <<buffer::bits>>,
          unsigned,
          state,
-         {:enumeration, %Enumeration{} = enumeration},
+         {:enumeration, enumeration},
          continuations
        ) do
     with {:ok, value} <- decode_zigzag(unsigned, 32, state, []) do
@@ -1832,13 +1908,13 @@ defmodule Parxuet.Thrift.Compact do
            | continuations
          ]
        ) do
-    seen = MapSet.put(seen, field_id)
+    seen = put_seen_field(seen, field, field_id)
 
     {values, union_value} =
       if record.union? do
         {values, {field.name, value}}
       else
-        {Map.put(values, field.name, value), union_value}
+        {put_record_value(values, field.name, value), union_value}
       end
 
     decode_record_fields(
@@ -1994,8 +2070,11 @@ defmodule Parxuet.Thrift.Compact do
         :string -> encode_binary(value, true, limits, path)
         {:list, element_schema} -> encode_list(value, element_schema, limits, depth, path)
         %Enumeration{} = enumeration -> encode_enumeration(value, enumeration, path)
+        %CompiledEnumeration{} = enumeration -> encode_enumeration(value, enumeration, path)
         %Record{union?: true} = union -> encode_union(value, union, limits, depth, path)
         %Record{} = record -> encode_record(value, record, limits, depth, path)
+        %CompiledRecord{union?: true} = union -> encode_union(value, union, limits, depth, path)
+        %CompiledRecord{} = record -> encode_record(value, record, limits, depth, path)
       end
     end
   end
@@ -2030,6 +2109,38 @@ defmodule Parxuet.Thrift.Compact do
     encode_error(:invalid_value, path, %{expected: :map, actual: value})
   end
 
+  defp encode_record(value, %CompiledRecord{} = record, limits, depth, path)
+       when is_map(value) do
+    {seen, present_count, present_fields} = Compiled.present_fields(record, value)
+
+    unknown =
+      if map_size(value) == present_count do
+        []
+      else
+        Enum.reject(Map.keys(value), &MapSet.member?(record.known_names, &1))
+      end
+
+    cond do
+      unknown != [] ->
+        encode_error(:unknown_fields, path, unknown)
+
+      (seen &&& record.required_mask) != record.required_mask ->
+        missing =
+          for %CompiledField{required?: true} = field <- record.fields,
+              (seen &&& field.bit) == 0,
+              do: field.name
+
+        encode_error(:missing_required_fields, path, missing)
+
+      true ->
+        encode_fields(present_fields, limits, depth, path, 0, [])
+    end
+  end
+
+  defp encode_record(value, %CompiledRecord{}, _limits, _depth, path) do
+    encode_error(:invalid_value, path, %{expected: :map, actual: value})
+  end
+
   defp encode_union(nil, %Record{}, _limits, _depth, _path), do: {:ok, <<@stop>>}
 
   defp encode_union({tag, value}, %Record{} = union, limits, depth, path) when is_atom(tag) do
@@ -2043,11 +2154,25 @@ defmodule Parxuet.Thrift.Compact do
     encode_error(:invalid_value, path, %{expected: :tagged_union, actual: value})
   end
 
+  defp encode_union(nil, %CompiledRecord{}, _limits, _depth, _path), do: {:ok, <<@stop>>}
+
+  defp encode_union({tag, value}, %CompiledRecord{} = union, limits, depth, path)
+       when is_atom(tag) do
+    case Compiled.union_field(union, tag) do
+      nil -> encode_error(:unknown_union_field, path, tag)
+      field -> encode_fields([{field, value}], limits, depth, path, 0, [])
+    end
+  end
+
+  defp encode_union(value, %CompiledRecord{}, _limits, _depth, path) do
+    encode_error(:invalid_value, path, %{expected: :tagged_union, actual: value})
+  end
+
   defp encode_fields([], _limits, _depth, _path, _last_id, encoded) do
     {:ok, [Enum.reverse(encoded), <<@stop>>]}
   end
 
-  defp encode_fields([{%Field{} = field, value} | fields], limits, depth, path, last_id, encoded) do
+  defp encode_fields([{field, value} | fields], limits, depth, path, last_id, encoded) do
     field_path = path ++ [field.name]
 
     if is_nil(value) do
@@ -2062,7 +2187,9 @@ defmodule Parxuet.Thrift.Compact do
   end
 
   defp encode_field_value(value, schema, limits, depth, path) do
-    if resolve(schema) == :bool do
+    schema = resolve(schema)
+
+    if schema == :bool do
       with :ok <- enforce_encode_depth(depth, limits, path) do
         if is_boolean(value) do
           {:ok, if(value, do: @boolean_true, else: @boolean_false), []}
@@ -2095,6 +2222,7 @@ defmodule Parxuet.Thrift.Compact do
 
   defp encode_list(values, element_schema, limits, depth, path) when is_list(values) do
     size = length(values)
+    element_schema = resolve(element_schema)
 
     with :ok <- enforce_encode_collection_size(size, limits, path),
          element_wire_type = wire_type_for(element_schema),
@@ -2154,7 +2282,7 @@ defmodule Parxuet.Thrift.Compact do
     encode_error(:invalid_value, path, %{expected: {:integer, bits}, actual: value})
   end
 
-  defp encode_enumeration(value, %Enumeration{} = enumeration, path) do
+  defp encode_enumeration(value, enumeration, path) do
     integer =
       cond do
         is_atom(value) -> Map.get(enumeration.by_name, value, :unknown)
@@ -2209,7 +2337,23 @@ defmodule Parxuet.Thrift.Compact do
     [<<(value &&& 0x7F) ||| 0x80>>, encode_unsigned_varint(value >>> 7)]
   end
 
+  defp record_field(%Record{fields_by_id: fields}, field_id), do: Map.get(fields, field_id)
+  defp record_field(%CompiledRecord{} = record, field_id), do: Compiled.field(record, field_id)
+
+  defp seen_field?(%MapSet{} = seen, %Field{id: field_id}),
+    do: MapSet.member?(seen, field_id)
+
+  defp seen_field?(seen, %CompiledField{bit: bit}) when is_integer(seen),
+    do: (seen &&& bit) != 0
+
+  defp put_seen_field(%MapSet{} = seen, %Field{}, field_id), do: MapSet.put(seen, field_id)
+  defp put_seen_field(seen, %CompiledField{bit: bit}, _field_id), do: seen ||| bit
+
+  defp put_record_value(%{} = values, name, value), do: Map.put(values, name, value)
+  defp put_record_value(values, name, value) when is_list(values), do: [{name, value} | values]
+
   defp resolve({:ref, module, function}), do: resolve(apply(module, function, []))
+  defp resolve(%CompiledReference{resolver: resolver, name: name}), do: resolver.record(name)
   defp resolve(schema), do: schema
 
   defp wire_type_for(schema) do
@@ -2224,7 +2368,9 @@ defmodule Parxuet.Thrift.Compact do
       :string -> @binary
       {:list, _schema} -> @list
       %Enumeration{} -> @i32
+      %CompiledEnumeration{} -> @i32
       %Record{} -> @struct
+      %CompiledRecord{} -> @struct
     end
   end
 

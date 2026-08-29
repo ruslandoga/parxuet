@@ -2,7 +2,10 @@ defmodule Parxuet.Parquet.ThriftTest do
   use ExUnit.Case, async: true
 
   alias Parxuet.Parquet.Thrift
+  alias Parxuet.Parquet.Thrift.Plan
   alias Parxuet.Parquet.Thrift.Schema
+  alias Parxuet.Thrift.Compact
+  alias Parxuet.Thrift.Compiled.Record, as: CompiledRecord
   alias Parxuet.Thrift.Error
   alias Parxuet.Thrift.Schema.Enumeration
   alias Parxuet.Thrift.Schema.Record
@@ -44,6 +47,23 @@ defmodule Parxuet.Parquet.ThriftTest do
 
     assert {:ok, ^metadata, ""} = Thrift.decode_file_metadata(encoded)
     assert {:ok, ^encoded} = Thrift.encode_file_metadata(metadata)
+  end
+
+  test "caches a fully resolved FileMetaData plan and keeps malformed errors exact" do
+    assert :ok = Plan.warmup()
+    assert %CompiledRecord{} = plan = Plan.file_metadata()
+    assert Plan.file_metadata() === plan
+
+    encoded = hex("15 02 19 1C 48 06 73 63 68 65 6D 61 15 00 00 16 00 19 0C 00")
+
+    assert Compact.decode(encoded, plan) == Compact.decode(encoded, Schema.file_metadata())
+
+    for size <- 0..(byte_size(encoded) - 1) do
+      prefix = binary_part(encoded, 0, size)
+
+      assert Thrift.decode_file_metadata(prefix) ==
+               Compact.decode(prefix, Schema.file_metadata())
+    end
   end
 
   test "decodes and byte-for-byte reproduces a DuckDB 1.5.5 footer" do
