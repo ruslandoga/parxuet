@@ -1,21 +1,9 @@
 # Parxuet
 
-**TODO: Add description**
+Parxuet is a dependency-free, pure Elixir implementation of the Apache Parquet file format.
 
-## Installation
+The project is currently in its foundational stage. It includes a bounded, schema-driven Apache
+Thrift Compact Protocol encoder and decoder for the Parquet 2.13.0 metadata schema. The column/page
+reader and writer are not implemented yet.
 
-If [available in Hex](https://hex.pm/docs/publish), the package can be installed
-by adding `parxuet` to your list of dependencies in `mix.exs`:
-
-```elixir
-def deps do
-  [
-    {:parxuet, "~> 0.1.0"}
-  ]
-end
-```
-
-Documentation can be generated with [ExDoc](https://github.com/elixir-lang/ex_doc)
-and published on [HexDocs](https://hexdocs.pm). Once published, the docs can
-be found at <https://hexdocs.pm/parxuet>.
-
+Parxuet targets Elixir 1.20 or later.
