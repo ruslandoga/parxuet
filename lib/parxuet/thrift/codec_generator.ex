@@ -72,9 +72,9 @@ defmodule Parxuet.Thrift.CodecGenerator do
       def field_index(unquote(codec_version_ast), _record, _field_id), do: nil
       def field_index(_stale_version, _record, _field_id), do: :stale
 
-      # Compatibility for a compiled plan from the unversioned codec. Returning
-      # no generated index makes its decoder take the generic error fallback
-      # instead of indexing a field table built for another schema version.
+      # A retained plan from the short-lived unversioned prototype cannot prove
+      # that its table matches this module. Treat its fields as unknown instead
+      # of risking an out-of-bounds lookup during that one-time transition.
       def field_index(_record, _field_id), do: nil
 
       unquote_splicing(encode_functions)
@@ -106,6 +106,8 @@ defmodule Parxuet.Thrift.CodecGenerator do
       unquote_splicing(union_index_clauses)
       def union_field_index(unquote(codec_version_ast), _record, _tag), do: nil
       def union_field_index(_stale_version, _record, _tag), do: :stale
+
+      # See the unversioned field-index transition note above.
       def union_field_index(_record, _tag), do: nil
     end
   end

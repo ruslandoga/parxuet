@@ -15,6 +15,13 @@ are controls, not writer benchmarks. The explicitly named
 optional totals, statistics, and unknown fields. Canonical output is tested by
 semantic re-decoding, never by unconditional byte identity.
 
+Resource finalization is an experimental-backend caveat: the BEAM may invoke a
+Rustler resource destructor during ordinary scheduler GC, and dropping a large
+Arrow metadata tree is not automatically dirty-scheduled. Keep the configured
+resource limits and concurrency conservative in latency-sensitive services. A
+production native backend should provide lifecycle-aware background cleanup or
+an explicit dirty-scheduled release operation.
+
 Decode uses `ParquetMetaDataReader::decode_metadata_with_options` with full
 `PageEncodingStats`, rather than Arrow's default lossy bitmask optimization.
 This is the public preservation-capable sibling of `decode_metadata` and uses

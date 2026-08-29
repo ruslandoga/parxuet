@@ -78,7 +78,7 @@ fn decode_and_copy_original_unchecked_dirty<'a>(
     env: Env<'a>,
     input: Binary<'a>,
 ) -> Result<Binary<'a>, String> {
-    let _resource = decode_resource(input.as_slice())?;
+    let (_metadata, _preflight) = decode_metadata(input.as_slice())?;
     copy_to_binary(env, input.as_slice())
 }
 
@@ -87,14 +87,13 @@ fn decode_and_encode_canonical_unchecked_dirty<'a>(
     env: Env<'a>,
     input: Binary<'a>,
 ) -> Result<Binary<'a>, String> {
-    let resource = decode_resource(input.as_slice())?;
-    let output = encode_arrow(&resource.metadata)?;
+    let (metadata, _preflight) = decode_metadata(input.as_slice())?;
+    let output = encode_arrow(&metadata)?;
     copy_to_binary(env, &output)
 }
 
 fn decode_resource(input: &[u8]) -> Result<MetadataResource, String> {
-    let preflight = validate_footer(input)?;
-    let metadata = decode_arrow(input)?;
+    let (metadata, preflight) = decode_metadata(input)?;
     let summary = summarize(&metadata, input.len(), preflight);
     let mut original_footer = Vec::new();
     original_footer
@@ -107,6 +106,12 @@ fn decode_resource(input: &[u8]) -> Result<MetadataResource, String> {
         original_footer,
         summary,
     })
+}
+
+fn decode_metadata(input: &[u8]) -> Result<(ParquetMetaData, Preflight), String> {
+    let preflight = validate_footer(input)?;
+    let metadata = decode_arrow(input)?;
+    Ok((metadata, preflight))
 }
 
 fn decode_arrow(input: &[u8]) -> Result<ParquetMetaData, String> {

@@ -13,6 +13,10 @@ defmodule Parxuet.Native do
   operation is semantic and can normalize or omit fields documented by Arrow.
 
   All native functions run on dirty CPU schedulers.
+
+  Resource destruction is performed by the BEAM's ordinary resource finalizer,
+  not a dirty NIF. Keep large-resource concurrency conservative until the
+  prototype gains lifecycle-aware background cleanup.
   """
 
   alias Parxuet.Native.Nif
