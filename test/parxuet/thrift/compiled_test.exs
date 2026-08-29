@@ -19,6 +19,20 @@ defmodule Parxuet.Thrift.CompiledTest do
     end
   end
 
+  defmodule MismatchedCodec do
+    @moduledoc false
+
+    def version, do: :current
+
+    def field_index(:current, _record, _field_id), do: 10_000
+    def field_index(_stale, _record, _field_id), do: :stale
+
+    def encode_fields(_version, _record, _value, _field_table), do: :stale
+
+    def union_field_index(:current, _record, _tag), do: 10_000
+    def union_field_index(_stale, _record, _tag), do: :stale
+  end
+
   test "pre-resolves a schema closure and builds dense field metadata" do
     schema = schema()
     assert %Record{} = compiled = Compiled.compile(schema)
@@ -112,6 +126,43 @@ defmodule Parxuet.Thrift.CompiledTest do
       assert {:error, %Error{}} = expected = Compact.encode(value, schema, options)
       assert Compact.encode(value, compiled, options) == expected
     end
+  end
+
+  test "codec version mismatches and invalid generated indexes use record-local fallbacks" do
+    schema =
+      Schema.record(:versioned, [
+        Schema.field(1, :first, :i32, required: true),
+        Schema.field(3, :last, :i32)
+      ])
+
+    compiled = Compiled.compile(schema, codec: MismatchedCodec, references: :resolved)
+    stale = %{compiled | codec_version: :stale}
+    value = %{first: 7, last: 8}
+
+    assert compiled.codec_version == :current
+    assert Compiled.field(compiled, 1).name == :first
+    assert Compiled.field(stale, 3).name == :last
+
+    assert {:ok, encoded} = Compact.encode(value, schema)
+    assert Compact.encode(value, compiled) == {:ok, encoded}
+    assert Compact.encode(value, stale) == {:ok, encoded}
+    assert Compact.decode(encoded, compiled) == {:ok, value, ""}
+    assert Compact.decode(encoded, stale) == {:ok, value, ""}
+
+    union =
+      Schema.union(:versioned_union, [
+        Schema.field(1, :first, :i32),
+        Schema.field(3, :last, :string)
+      ])
+
+    compiled_union = Compiled.compile(union, codec: MismatchedCodec, references: :resolved)
+    stale_union = %{compiled_union | codec_version: :stale}
+
+    assert Compiled.union_field(compiled_union, :last).name == :last
+    assert Compiled.union_field(stale_union, :first).name == :first
+
+    assert Compact.encode({:last, "value"}, compiled_union) ==
+             Compact.encode({:last, "value"}, union)
   end
 
   defp schema do

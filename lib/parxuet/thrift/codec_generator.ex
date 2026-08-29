@@ -6,6 +6,8 @@ defmodule Parxuet.Thrift.CodecGenerator do
   alias Parxuet.Thrift.Schema.Enumeration, as: SchemaEnumeration
   alias Parxuet.Thrift.Schema.Record, as: SchemaRecord
 
+  @generated_codec_version 1
+
   defmacro __using__(options) do
     schema_module = options |> Keyword.fetch!(:schema_module) |> Macro.expand(__CALLER__)
     roots = Keyword.fetch!(options, :roots)
@@ -20,6 +22,14 @@ defmodule Parxuet.Thrift.CodecGenerator do
       |> Enum.reduce(%{}, &collect_records/2)
       |> Enum.sort_by(fn {name, _record} -> name end)
 
+    codec_version =
+      {@generated_codec_version,
+       records
+       |> :erlang.term_to_binary([:deterministic])
+       |> :erlang.md5()}
+
+    codec_version_ast = Macro.escape(codec_version)
+
     field_index_clauses =
       for {name, record} <- records,
           field <- record.fields do
@@ -27,13 +37,14 @@ defmodule Parxuet.Thrift.CodecGenerator do
         index = field.id - minimum_field_id
 
         quote do
-          def field_index(unquote(name), unquote(field.id)), do: unquote(index)
+          def field_index(unquote(codec_version_ast), unquote(name), unquote(field.id)),
+            do: unquote(index)
         end
       end
 
     encode_functions =
       for {name, record} <- records do
-        encode_fields_definition(name, record)
+        encode_fields_definition(codec_version_ast, name, record)
       end
 
     union_index_clauses =
@@ -43,19 +54,58 @@ defmodule Parxuet.Thrift.CodecGenerator do
         index = field.id - minimum_field_id
 
         quote do
-          def union_field_index(unquote(name), unquote(field.name)), do: unquote(index)
+          def union_field_index(
+                unquote(codec_version_ast),
+                unquote(name),
+                unquote(field.name)
+              ),
+              do: unquote(index)
         end
       end
 
     quote do
       import Bitwise
 
+      def version, do: unquote(codec_version_ast)
+
       unquote_splicing(field_index_clauses)
+      def field_index(unquote(codec_version_ast), _record, _field_id), do: nil
+      def field_index(_stale_version, _record, _field_id), do: :stale
+
+      # Compatibility for a compiled plan from the unversioned codec. Returning
+      # no generated index makes its decoder take the generic error fallback
+      # instead of indexing a field table built for another schema version.
       def field_index(_record, _field_id), do: nil
 
       unquote_splicing(encode_functions)
+      def encode_fields(_stale_version, _record, _value, _field_table), do: :stale
+
+      # Compatibility for an unversioned compiled encoder during an upgrade.
+      # Iterate only the fields that actually exist in its retained table.
+      def encode_fields(_record, value, field_table) do
+        field_table
+        |> Tuple.to_list()
+        |> Enum.reduce({0, 0, []}, fn
+          nil, accumulator ->
+            accumulator
+
+          field, {seen, count, fields} ->
+            case Map.fetch(value, field.name) do
+              {:ok, field_value} ->
+                {seen ||| field.bit, count + 1, [{field, field_value} | fields]}
+
+              :error ->
+                {seen, count, fields}
+            end
+        end)
+        |> then(fn {seen, count, fields} ->
+          {seen, count, :lists.reverse(fields)}
+        end)
+      end
 
       unquote_splicing(union_index_clauses)
+      def union_field_index(unquote(codec_version_ast), _record, _tag), do: nil
+      def union_field_index(_stale_version, _record, _tag), do: :stale
       def union_field_index(_record, _tag), do: nil
     end
   end
@@ -87,7 +137,7 @@ defmodule Parxuet.Thrift.CodecGenerator do
   defp collect_records(%SchemaEnumeration{}, records), do: records
   defp collect_records(_primitive, records), do: records
 
-  defp encode_fields_definition(name, %SchemaRecord{} = record) do
+  defp encode_fields_definition(codec_version_ast, name, %SchemaRecord{} = record) do
     context = __MODULE__
     value = Macro.var(:value, context)
     field_table = Macro.var(:field_table, context)
@@ -145,7 +195,12 @@ defmodule Parxuet.Thrift.CodecGenerator do
       end)
 
     quote do
-      def encode_fields(unquote(name), unquote(value), unquote(field_table)) do
+      def encode_fields(
+            unquote(codec_version_ast),
+            unquote(name),
+            unquote(value),
+            unquote(field_table)
+          ) do
         unquote(initial)
         unquote_splicing(Enum.reverse(steps))
 

@@ -17,12 +17,7 @@ defmodule Parxuet.Parquet.Thrift.Plan do
 
   @registry_cache_key {__MODULE__, :registry}
   @not_cached {__MODULE__, :not_cached}
-  @cache_version {
-    2,
-    Schema.module_info(:md5),
-    Generated.module_info(:md5),
-    Compiled.module_info(:md5)
-  }
+  @cache_layout_version 2
 
   for root <- @roots do
     @spec unquote(root)() :: Compiled.Record.t()
@@ -41,14 +36,15 @@ defmodule Parxuet.Parquet.Thrift.Plan do
 
   defp fetch_root(root) do
     key = {__MODULE__, :root, root}
+    version = cache_version()
 
     case :persistent_term.get(key, @not_cached) do
-      {@cache_version, plan} -> plan
-      _missing_or_stale -> compile_and_cache_root(key, root)
+      {^version, plan} -> plan
+      _missing_or_stale -> compile_and_cache_root(key, root, version)
     end
   end
 
-  defp compile_and_cache_root(key, root) do
+  defp compile_and_cache_root(key, root, version) do
     plan =
       root
       |> then(&apply(Schema, &1, []))
@@ -58,20 +54,26 @@ defmodule Parxuet.Parquet.Thrift.Plan do
         references: :resolved
       )
 
-    :persistent_term.put(key, {@cache_version, plan})
-    plan
+    if cache_version() == version do
+      :persistent_term.put(key, {version, plan})
+      plan
+    else
+      fetch_root(root)
+    end
   end
 
   # Kept for symbolic plans retained across an application upgrade and callers
   # of the internal record resolver. New roots contain no symbolic references.
   defp registry do
+    version = cache_version()
+
     case :persistent_term.get(@registry_cache_key, @not_cached) do
-      {@cache_version, registry} -> registry
-      _missing_or_stale -> compile_and_cache()
+      {^version, registry} -> registry
+      _missing_or_stale -> compile_and_cache_registry(version)
     end
   end
 
-  defp compile_and_cache do
+  defp compile_and_cache_registry(version) do
     schemas = Map.new(@roots, &{&1, apply(Schema, &1, [])})
 
     registry =
@@ -80,7 +82,28 @@ defmodule Parxuet.Parquet.Thrift.Plan do
         resolver: __MODULE__
       )
 
-    :persistent_term.put(@registry_cache_key, {@cache_version, registry})
-    registry
+    if cache_version() == version do
+      :persistent_term.put(@registry_cache_key, {version, registry})
+      registry
+    else
+      registry()
+    end
+  end
+
+  defp cache_version do
+    {
+      @cache_layout_version,
+      Schema.module_info(:md5),
+      generated_version(),
+      Compiled.module_info(:md5)
+    }
+  end
+
+  defp generated_version do
+    if function_exported?(Generated, :version, 0) do
+      Generated.version()
+    else
+      {:legacy, Generated.module_info(:md5)}
+    end
   end
 end

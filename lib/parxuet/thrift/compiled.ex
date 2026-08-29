@@ -36,7 +36,8 @@ defmodule Parxuet.Thrift.Compiled do
       :maximum_field_id,
       :required_mask,
       :known_names,
-      :codec
+      :codec,
+      :codec_version
     ]
     defstruct [
       :name,
@@ -48,6 +49,7 @@ defmodule Parxuet.Thrift.Compiled do
       :required_mask,
       :known_names,
       :codec,
+      :codec_version,
       union?: false
     ]
 
@@ -61,6 +63,7 @@ defmodule Parxuet.Thrift.Compiled do
             required_mask: non_neg_integer(),
             known_names: MapSet.t(atom()),
             codec: module() | nil,
+            codec_version: term(),
             union?: boolean()
           }
   end
@@ -138,42 +141,85 @@ defmodule Parxuet.Thrift.Compiled do
   end
 
   @spec field(CompiledRecord.t(), integer()) :: CompiledField.t() | nil
-  def field(
-        %CompiledRecord{codec: codec, name: name, field_table: table},
-        field_id
-      )
-      when is_atom(codec) and not is_nil(codec) do
-    case codec.field_index(name, field_id) do
-      nil -> nil
-      index -> elem(table, index)
+  def field(%CompiledRecord{} = record, field_id) do
+    case generated_field(record, field_id) do
+      {:ok, field} -> field
+      :fallback -> table_field(record, field_id)
     end
   end
 
-  def field(
-        %CompiledRecord{
-          field_table: table,
-          minimum_field_id: minimum,
-          maximum_field_id: maximum
-        },
-        field_id
-      )
-      when field_id >= minimum and field_id <= maximum do
-    elem(table, field_id - minimum)
+  defp generated_field(
+         %CompiledRecord{codec: codec, name: name, field_table: table} = record,
+         field_id
+       )
+       when is_atom(codec) and not is_nil(codec) do
+    version = Map.get(record, :codec_version)
+
+    if not is_nil(version) do
+      case codec.field_index(version, name, field_id) do
+        nil ->
+          {:ok, nil}
+
+        index when is_integer(index) and index >= 0 and index < tuple_size(table) ->
+          case elem(table, index) do
+            %CompiledField{id: ^field_id} = field -> {:ok, field}
+            _wrong_table_entry -> :fallback
+          end
+
+        _stale_or_invalid_index ->
+          :fallback
+      end
+    else
+      :fallback
+    end
   end
 
-  def field(%CompiledRecord{}, _field_id), do: nil
+  defp generated_field(%CompiledRecord{}, _field_id), do: :fallback
+
+  defp table_field(
+         %CompiledRecord{
+           field_table: table,
+           minimum_field_id: minimum,
+           maximum_field_id: maximum
+         },
+         field_id
+       )
+       when field_id >= minimum and field_id <= maximum do
+    index = field_id - minimum
+
+    if index < tuple_size(table) do
+      case elem(table, index) do
+        %CompiledField{id: ^field_id} = field -> field
+        _hole_or_wrong_entry -> nil
+      end
+    end
+  end
+
+  defp table_field(%CompiledRecord{}, _field_id), do: nil
 
   @spec present_fields(CompiledRecord.t(), map()) ::
           {non_neg_integer(), non_neg_integer(), [{CompiledField.t(), term()}]}
   def present_fields(
-        %CompiledRecord{codec: codec, name: name, field_table: table},
+        %CompiledRecord{codec: codec, name: name, field_table: table} = record,
         value
       )
       when is_atom(codec) and not is_nil(codec) do
-    codec.encode_fields(name, value, table)
+    version = Map.get(record, :codec_version)
+
+    if not is_nil(version) do
+      case codec.encode_fields(version, name, value, table) do
+        {seen, count, fields} -> {seen, count, fields}
+        :stale -> present_fields_fallback(record, value)
+      end
+    else
+      present_fields_fallback(record, value)
+    end
   end
 
-  def present_fields(%CompiledRecord{fields: fields}, value) do
+  def present_fields(%CompiledRecord{} = record, value),
+    do: present_fields_fallback(record, value)
+
+  defp present_fields_fallback(%CompiledRecord{fields: fields}, value) do
     fields
     |> Enum.reduce({0, 0, []}, fn field, {seen, count, present} ->
       case Map.fetch(value, field.name) do
@@ -188,11 +234,26 @@ defmodule Parxuet.Thrift.Compiled do
   end
 
   @spec union_field(CompiledRecord.t(), atom()) :: CompiledField.t() | nil
-  def union_field(%CompiledRecord{codec: codec, name: name, field_table: table}, tag)
+  def union_field(%CompiledRecord{codec: codec, name: name, field_table: table} = record, tag)
       when is_atom(codec) and not is_nil(codec) do
-    case codec.union_field_index(name, tag) do
-      nil -> nil
-      index -> elem(table, index)
+    version = Map.get(record, :codec_version)
+
+    if not is_nil(version) do
+      case codec.union_field_index(version, name, tag) do
+        nil ->
+          nil
+
+        index when is_integer(index) and index >= 0 and index < tuple_size(table) ->
+          case elem(table, index) do
+            %CompiledField{name: ^tag} = field -> field
+            _wrong_table_entry -> Map.get(record.fields_by_name, tag)
+          end
+
+        _stale_or_invalid_index ->
+          Map.get(record.fields_by_name, tag)
+      end
+    else
+      Map.get(record.fields_by_name, tag)
     end
   end
 
@@ -331,9 +392,16 @@ defmodule Parxuet.Thrift.Compiled do
         end),
       known_names: MapSet.new(fields, & &1.name),
       codec: codec,
+      codec_version: codec_version(codec),
       union?: record.union?
     }
   end
+
+  defp codec_version(codec) when is_atom(codec) and not is_nil(codec) do
+    if function_exported?(codec, :version, 0), do: codec.version()
+  end
+
+  defp codec_version(_codec), do: nil
 
   defp field_table([]), do: {0, -1, {}}
 
