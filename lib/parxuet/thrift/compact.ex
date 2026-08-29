@@ -712,47 +712,97 @@ defmodule Parxuet.Thrift.Compact do
     read_error(state, 1, byte_size(buffer), element_path)
   end
 
-  defp decode_list_i8_element(
-         <<value::signed-integer-size(8), rest::bits>>,
-         state,
-         schema,
-         remaining,
-         depth,
-         path,
-         index,
-         values,
-         element_path,
-         continuations
-       ) do
-    with {:ok, state} <- consume(state, 1, element_path) do
-      continue_list_element(
-        rest,
-        state,
-        value,
-        schema,
-        remaining,
-        depth,
-        path,
-        index,
-        values,
-        continuations
-      )
+  # Generate identical scalar/list clauses without moving the cursor into a runtime helper.
+  fixed_scalar_decoder_specs = [
+    {:decode_list_i8_element, :decode_i8, 1,
+     [
+       {quote(do: <<var!(value)::signed-integer-size(8), var!(rest)::bits>>),
+        quote(do: var!(value))}
+     ]},
+    {:decode_list_double_element, :decode_double, 8,
+     [
+       {quote(do: <<var!(value)::float-little-size(64), var!(rest)::bits>>),
+        quote(do: var!(value))},
+       {quote(do: <<var!(bits)::unsigned-little-integer-size(64), var!(rest)::bits>>),
+        quote do
+          fraction = var!(bits) &&& 0x000F_FFFF_FFFF_FFFF
+
+          cond do
+            fraction != 0 -> {:nan, var!(bits)}
+            var!(bits) >>> 63 == 0 -> :positive_infinity
+            true -> :negative_infinity
+          end
+        end}
+     ]}
+  ]
+
+  for {list_decoder, _value_decoder, size, variants} <- fixed_scalar_decoder_specs do
+    for {buffer_pattern, value_expression} <- variants do
+      defp unquote(list_decoder)(
+             unquote(buffer_pattern),
+             state,
+             schema,
+             remaining,
+             depth,
+             path,
+             index,
+             values,
+             element_path,
+             continuations
+           ) do
+        with {:ok, state} <- consume(state, unquote(size), element_path) do
+          value = unquote(value_expression)
+
+          continue_list_element(
+            var!(rest),
+            state,
+            value,
+            schema,
+            remaining,
+            depth,
+            path,
+            index,
+            values,
+            continuations
+          )
+        end
+      end
+    end
+
+    defp unquote(list_decoder)(
+           <<buffer::bits>>,
+           state,
+           _schema,
+           _remaining,
+           _depth,
+           _path,
+           _index,
+           _values,
+           element_path,
+           _continuations
+         ) do
+      read_error(state, unquote(size), byte_size(buffer), element_path)
     end
   end
 
-  defp decode_list_i8_element(
-         <<buffer::bits>>,
-         state,
-         _schema,
-         _remaining,
-         _depth,
-         _path,
-         _index,
-         _values,
-         element_path,
-         _continuations
-       ) do
-    read_error(state, 1, byte_size(buffer), element_path)
+  for {_list_decoder, value_decoder, size, variants} <- fixed_scalar_decoder_specs do
+    for {buffer_pattern, value_expression} <- variants do
+      defp unquote(value_decoder)(
+             unquote(buffer_pattern),
+             state,
+             path,
+             continuations
+           ) do
+        with {:ok, state} <- consume(state, unquote(size), path) do
+          value = unquote(value_expression)
+          continue_decoding(var!(rest), value, state, continuations)
+        end
+      end
+    end
+
+    defp unquote(value_decoder)(<<buffer::bits>>, state, path, _continuations) do
+      read_error(state, unquote(size), byte_size(buffer), path)
+    end
   end
 
   defp decode_list_integer_element(
@@ -910,86 +960,6 @@ defmodule Parxuet.Thrift.Compact do
          _continuations
        ) do
     read_error(state, 1, 0, element_path)
-  end
-
-  defp decode_list_double_element(
-         <<value::float-little-size(64), rest::bits>>,
-         state,
-         schema,
-         remaining,
-         depth,
-         path,
-         index,
-         values,
-         element_path,
-         continuations
-       ) do
-    with {:ok, state} <- consume(state, 8, element_path) do
-      continue_list_element(
-        rest,
-        state,
-        value,
-        schema,
-        remaining,
-        depth,
-        path,
-        index,
-        values,
-        continuations
-      )
-    end
-  end
-
-  defp decode_list_double_element(
-         <<bits::unsigned-little-integer-size(64), rest::bits>>,
-         state,
-         schema,
-         remaining,
-         depth,
-         path,
-         index,
-         values,
-         element_path,
-         continuations
-       ) do
-    with {:ok, state} <- consume(state, 8, element_path) do
-      fraction = bits &&& 0x000F_FFFF_FFFF_FFFF
-
-      value =
-        cond do
-          fraction != 0 -> {:nan, bits}
-          bits >>> 63 == 0 -> :positive_infinity
-          true -> :negative_infinity
-        end
-
-      continue_list_element(
-        rest,
-        state,
-        value,
-        schema,
-        remaining,
-        depth,
-        path,
-        index,
-        values,
-        continuations
-      )
-    end
-  end
-
-  defp decode_list_double_element(
-         <<buffer::bits>>,
-         state,
-         _schema,
-         _remaining,
-         _depth,
-         _path,
-         _index,
-         _values,
-         element_path,
-         _continuations
-       ) do
-    read_error(state, 8, byte_size(buffer), element_path)
   end
 
   defp decode_list_binary_element(
@@ -1205,16 +1175,6 @@ defmodule Parxuet.Thrift.Compact do
     read_error(state, 1, byte_size(buffer), path)
   end
 
-  defp decode_i8(<<value::signed-integer-size(8), rest::bits>>, state, path, continuations) do
-    with {:ok, state} <- consume(state, 1, path) do
-      continue_decoding(rest, value, state, continuations)
-    end
-  end
-
-  defp decode_i8(<<buffer::bits>>, state, path, _continuations) do
-    read_error(state, 1, byte_size(buffer), path)
-  end
-
   defp decode_signed_integer(<<buffer::bits>>, state, bits, path, continuations) do
     {max_bytes, max_unsigned} = integer_wire_bounds(bits)
 
@@ -1245,36 +1205,6 @@ defmodule Parxuet.Thrift.Compact do
       {:enumeration, enumeration},
       continuations
     )
-  end
-
-  defp decode_double(<<value::float-little-size(64), rest::bits>>, state, path, continuations) do
-    with {:ok, state} <- consume(state, 8, path) do
-      continue_decoding(rest, value, state, continuations)
-    end
-  end
-
-  defp decode_double(
-         <<bits::unsigned-little-integer-size(64), rest::bits>>,
-         state,
-         path,
-         continuations
-       ) do
-    with {:ok, state} <- consume(state, 8, path) do
-      fraction = bits &&& 0x000F_FFFF_FFFF_FFFF
-
-      value =
-        cond do
-          fraction != 0 -> {:nan, bits}
-          bits >>> 63 == 0 -> :positive_infinity
-          true -> :negative_infinity
-        end
-
-      continue_decoding(rest, value, state, continuations)
-    end
-  end
-
-  defp decode_double(<<buffer::bits>>, state, path, _continuations) do
-    read_error(state, 8, byte_size(buffer), path)
   end
 
   defp decode_binary(<<buffer::bits>>, state, string?, path, continuations) do
