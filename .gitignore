@@ -22,3 +22,6 @@ erl_crash.dump
 # Ignore package tarball (built via "mix hex.build").
 parxuet-*.tar
 
+# Rustler build output.
+/native/parxuet_native/target/
+/priv/native/
