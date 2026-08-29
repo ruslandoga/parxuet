@@ -1,18 +1,5 @@
 defmodule Parxuet do
   @moduledoc """
-  Documentation for `Parxuet`.
+  A pure Elixir reader and writer for Apache Parquet files.
   """
-
-  @doc """
-  Hello world.
-
-  ## Examples
-
-      iex> Parxuet.hello()
-      :world
-
-  """
-  def hello do
-    :world
-  end
 end

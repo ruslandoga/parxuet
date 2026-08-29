@@ -1,0 +1,17 @@
+[package]
+name = "parxuet_native"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+parquet = { version = "=59.2.0", default-features = false }
+rustler = { version = "=0.38.0", default-features = false, features = ["nif_version_2_16"] }
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+strip = "symbols"
